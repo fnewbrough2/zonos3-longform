@@ -21,12 +21,13 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar
 
 FPS = 15.0
 MIN_MAX_FRAMES = 300
@@ -42,11 +43,57 @@ DEFAULT_LOCK_TIMEOUT = 3600
 
 WORD_RE = re.compile(r"\b[\w]+(?:['’-][\w]+)*\b")
 EOS_RE = re.compile(r"tts:\s*(\d+)\s+frames,\s*eos_frame=(-?\d+)")
+SENTENCE_RE = re.compile(r'.+?(?:[.!?]+["\'”’)\]]*(?=\s+|$)|$)')
+ABBREVIATIONS = frozenset(
+    {
+        "dr.",
+        "mr.",
+        "mrs.",
+        "ms.",
+        "prof.",
+        "sr.",
+        "jr.",
+        "st.",
+        "vs.",
+        "e.g.",
+        "i.e.",
+        "u.s.",
+        "u.s.a.",
+        "a.m.",
+        "p.m.",
+        "no.",
+    }
+)
+
+T = TypeVar("T")
 
 
 def count_words(text: str) -> int:
     """Count spoken words in a string."""
     return len(WORD_RE.findall(text))
+
+
+def _ends_with_abbreviation(segment: str) -> bool:
+    """Return True if segment ends with a common abbreviation like Dr. or U.S.A."""
+    tokens = segment.strip().split()
+    if not tokens:
+        return False
+    last = tokens[-1].lstrip("([{\"'“‘").rstrip(")]}\"'”’").lower()
+    return last in ABBREVIATIONS
+
+
+def split_sentences(paragraph: str) -> list[str]:
+    """Split a paragraph into sentences without breaking decimals or abbreviations."""
+    raw = [s.strip() for s in SENTENCE_RE.findall(paragraph) if s.strip()]
+    if not raw:
+        return []
+    merged: list[str] = []
+    for seg in raw:
+        if merged and _ends_with_abbreviation(merged[-1]):
+            merged[-1] = f"{merged[-1]} {seg}"
+        else:
+            merged.append(seg)
+    return merged
 
 
 def split_long_piece(piece: str, limit: int) -> list[str]:
@@ -70,6 +117,8 @@ def split_long_piece(piece: str, limit: int) -> list[str]:
             if all(count_words(x) <= limit for x in out):
                 return out
     words = piece.split()
+    if len(words) <= 1:
+        return [piece]
     n_parts = max(2, math.ceil(len(words) / max(1, limit)))
     step = math.ceil(len(words) / n_parts)
     return [" ".join(words[i : i + step]) for i in range(0, len(words), step)]
@@ -89,12 +138,7 @@ def split_chunks(raw_text: str, limit: int = DEFAULT_MAX_CHUNK_WORDS) -> list[st
     ]
     sentences: list[str] = []
     for para in paragraphs:
-        sents = [
-            s.strip()
-            for s in re.findall(r'[^.!?]+(?:[.!?]+["\'”’)\]]*|$)', para)
-            if s.strip()
-        ]
-        for s in sents:
+        for s in split_sentences(para):
             sentences.extend(split_long_piece(s, limit))
     chunks: list[str] = []
     cur = ""
@@ -154,21 +198,45 @@ def calc_tempo(text: str, duration_sec: float, wpm: float = DEFAULT_WPM) -> floa
     return max(0.8, min(1.2, duration_sec / max(target, 0.1)))
 
 
+def resolve_numeric_arg(
+    cli_val: Optional[T],
+    env_name: str,
+    default: T,
+    cast: Callable[[str], T],
+    flag_name: str,
+) -> T:
+    """Resolve a numeric CLI argument with safe environment variable fallback."""
+    if cli_val is not None:
+        return cli_val
+    raw = os.environ.get(env_name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return cast(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid value for {env_name} ({flag_name}): {raw!r}") from exc
+
+
 def resolve_zonos_bin(cli_arg: Optional[str]) -> Optional[str]:
     """Resolve path to zonos3-cli from CLI arg, env var, or PATH."""
     candidate = cli_arg or os.environ.get("ZONOS3_BIN")
     if candidate:
+        if os.path.sep not in candidate and (os.path.altsep is None or os.path.altsep not in candidate):
+            found = shutil.which(candidate)
+            if found:
+                return found
         return candidate
     return shutil.which("zonos3-cli")
 
 
 def resolve_model_path(cli_arg: Optional[str], zonos_bin: Optional[str]) -> Optional[str]:
-    """Resolve backbone GGUF path from CLI arg, env var, or relative to zonos3-cli."""
+    """Resolve backbone GGUF path from CLI arg, env var, or relative to realpath(zonos3-cli)."""
     candidate = cli_arg or os.environ.get("ZONOS3_MODEL")
     if candidate:
         return candidate
     if zonos_bin:
-        bin_dir = os.path.dirname(os.path.abspath(zonos_bin))
+        real_bin = os.path.realpath(zonos_bin)
+        bin_dir = os.path.dirname(real_bin)
         for rel in (
             os.path.join(bin_dir, "..", "gguf", "backbone-ptq.gguf"),
             os.path.join(bin_dir, "backbone-ptq.gguf"),
@@ -255,7 +323,7 @@ def make_subprocess_runner(
             lock_timeout=lock_timeout,
         )
         if verbose:
-            print(f"[zonos3] exec: {' '.join(cmd)}", file=sys.stderr)
+            print(f"[zonos3] exec: {shlex.join(cmd)}", file=sys.stderr)
         with open(log_path, "w", encoding="utf-8") as lf:
             proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT)
         with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
@@ -391,7 +459,7 @@ def encode_final(
     wpm: float = DEFAULT_WPM,
     time_fit: bool = True,
 ) -> float:
-    """Apply optional WPM time-fit and limiter, then encode to MP3 or WAV."""
+    """Apply optional WPM time-fit and limiter, then encode to WAV (.wav) or MP3."""
     dur_str = subprocess.check_output(
         [
             "ffprobe",
@@ -418,10 +486,16 @@ def encode_final(
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
+    lower_out = out_path.lower()
     cmd = ["ffmpeg", "-v", "error", "-y", "-i", raw_wav, "-af", af]
-    if out_path.lower().endswith(".wav"):
+    if lower_out.endswith(".wav"):
         cmd.extend(["-codec:a", "pcm_s16le", out_path])
     else:
+        if not lower_out.endswith(".mp3"):
+            print(
+                f"[zonos3] note: unrecognized extension for {out_path!r}; encoding as MP3 (use .wav for WAV output)",
+                file=sys.stderr,
+            )
         cmd.extend(["-codec:a", "libmp3lame", "-q:a", "2", out_path])
 
     proc = subprocess.run(cmd, stderr=subprocess.PIPE, text=True)
@@ -480,10 +554,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--text", help="Text to synthesize.")
     src.add_argument("--text-file", help="Path to UTF-8 text file, or '-' for stdin.")
 
-    p.add_argument("-o", "--out", help="Output audio path (.mp3 or .wav). Required unless --dry-run.")
+    p.add_argument("-o", "--out", help="Output audio path (.wav for WAV; other extensions encode as MP3). Required unless --dry-run.")
     p.add_argument(
         "--embedding",
-        default=os.environ.get("ZONOS3_EMBEDDING"),
+        default=None,
         help="Path to .npy speaker embedding (env: ZONOS3_EMBEDDING).",
     )
     p.add_argument(
@@ -504,44 +578,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--wpm",
         type=float,
-        default=float(os.environ.get("ZONOS3_WPM", DEFAULT_WPM)),
-        help=f"Target words per minute for dynamic --max and time-fit (default: {DEFAULT_WPM:g}).",
+        default=None,
+        help=f"Target words per minute for dynamic --max and time-fit (env: ZONOS3_WPM; default: {DEFAULT_WPM:g}).",
     )
     p.add_argument(
         "--speaking-rate",
         type=float,
-        default=float(os.environ.get("ZONOS3_SPEAKING_RATE", DEFAULT_SPEAKING_RATE)),
-        help=f"ZONOS3 --speaking-rate value (default: {DEFAULT_SPEAKING_RATE:g}).",
+        default=None,
+        help=f"ZONOS3 --speaking-rate value (env: ZONOS3_SPEAKING_RATE; default: {DEFAULT_SPEAKING_RATE:g}).",
     )
     p.add_argument(
         "--cfg-scale",
         type=float,
-        default=float(os.environ.get("ZONOS3_CFG_SCALE", DEFAULT_CFG_SCALE)),
-        help=f"ZONOS3 --cfg-scale value (default: {DEFAULT_CFG_SCALE:g}).",
+        default=None,
+        help=f"ZONOS3 --cfg-scale value (env: ZONOS3_CFG_SCALE; default: {DEFAULT_CFG_SCALE:g}).",
     )
     p.add_argument(
         "--seed",
         type=int,
-        default=int(os.environ.get("ZONOS3_SEED", DEFAULT_SEED)),
-        help=f"Random seed passed to zonos3-cli (default: {DEFAULT_SEED}).",
+        default=None,
+        help=f"Random seed passed to zonos3-cli (env: ZONOS3_SEED; default: {DEFAULT_SEED}).",
     )
     p.add_argument(
         "--max-chunk-words",
         type=int,
-        default=int(os.environ.get("ZONOS3_MAX_CHUNK_WORDS", DEFAULT_MAX_CHUNK_WORDS)),
-        help=f"Maximum words per chunk before sentence splitting (default: {DEFAULT_MAX_CHUNK_WORDS}).",
+        default=None,
+        help=f"Maximum words per chunk before sentence splitting (env: ZONOS3_MAX_CHUNK_WORDS; default: {DEFAULT_MAX_CHUNK_WORDS}).",
     )
     p.add_argument(
         "--safe-max-frames",
         type=int,
-        default=int(os.environ.get("ZONOS3_SAFE_MAX_FRAMES", DEFAULT_SAFE_MAX_FRAMES)),
-        help=f"Upper cap for --max frames at 15 fps (default: {DEFAULT_SAFE_MAX_FRAMES}).",
+        default=None,
+        help=f"Upper cap for --max frames at 15 fps (env: ZONOS3_SAFE_MAX_FRAMES; default: {DEFAULT_SAFE_MAX_FRAMES}).",
     )
     p.add_argument(
         "--pause-ms",
         type=int,
-        default=int(os.environ.get("ZONOS3_PAUSE_MS", DEFAULT_PAUSE_MS)),
-        help=f"Silence between stitched chunks in ms (default: {DEFAULT_PAUSE_MS}).",
+        default=None,
+        help=f"Silence between stitched chunks in ms (env: ZONOS3_PAUSE_MS; default: {DEFAULT_PAUSE_MS}).",
     )
     p.add_argument(
         "--no-time-fit",
@@ -550,14 +624,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--lock-file",
-        default=os.environ.get("ZONOS3_LOCK_FILE", DEFAULT_LOCK_FILE),
-        help=f"flock file path to serialize CPU renders (default: {DEFAULT_LOCK_FILE}).",
+        default=None,
+        help=f"flock file path to serialize CPU renders (env: ZONOS3_LOCK_FILE; default: {DEFAULT_LOCK_FILE}).",
     )
     p.add_argument(
         "--lock-timeout",
         type=int,
-        default=int(os.environ.get("ZONOS3_LOCK_TIMEOUT", DEFAULT_LOCK_TIMEOUT)),
-        help=f"Seconds to wait for flock (default: {DEFAULT_LOCK_TIMEOUT}).",
+        default=None,
+        help=f"Seconds to wait for flock (env: ZONOS3_LOCK_TIMEOUT; default: {DEFAULT_LOCK_TIMEOUT}).",
     )
     p.add_argument(
         "--no-lock",
@@ -566,8 +640,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--fallback-cmd",
-        default=os.environ.get("ZONOS3_FALLBACK_CMD"),
-        help="Optional shell fallback command (receives ZONOS3_TEXT and ZONOS3_OUT env vars).",
+        default=None,
+        help="Optional shell fallback command (env: ZONOS3_FALLBACK_CMD; receives ZONOS3_TEXT and ZONOS3_OUT).",
     )
     p.add_argument(
         "--dry-run",
@@ -601,11 +675,78 @@ def read_input_text(args: argparse.Namespace) -> str:
     raise ValueError("Provide input via --text, --text-file, or stdin.")
 
 
+def resolve_and_validate_options(args: argparse.Namespace) -> dict[str, object]:
+    """Resolve env defaults and validate numeric bounds."""
+    wpm = resolve_numeric_arg(args.wpm, "ZONOS3_WPM", DEFAULT_WPM, float, "--wpm")
+    speaking_rate = resolve_numeric_arg(
+        args.speaking_rate, "ZONOS3_SPEAKING_RATE", DEFAULT_SPEAKING_RATE, float, "--speaking-rate"
+    )
+    cfg_scale = resolve_numeric_arg(
+        args.cfg_scale, "ZONOS3_CFG_SCALE", DEFAULT_CFG_SCALE, float, "--cfg-scale"
+    )
+    seed = resolve_numeric_arg(args.seed, "ZONOS3_SEED", DEFAULT_SEED, int, "--seed")
+    max_chunk_words = resolve_numeric_arg(
+        args.max_chunk_words,
+        "ZONOS3_MAX_CHUNK_WORDS",
+        DEFAULT_MAX_CHUNK_WORDS,
+        int,
+        "--max-chunk-words",
+    )
+    safe_max_frames = resolve_numeric_arg(
+        args.safe_max_frames,
+        "ZONOS3_SAFE_MAX_FRAMES",
+        DEFAULT_SAFE_MAX_FRAMES,
+        int,
+        "--safe-max-frames",
+    )
+    pause_ms = resolve_numeric_arg(
+        args.pause_ms, "ZONOS3_PAUSE_MS", DEFAULT_PAUSE_MS, int, "--pause-ms"
+    )
+    lock_timeout = resolve_numeric_arg(
+        args.lock_timeout, "ZONOS3_LOCK_TIMEOUT", DEFAULT_LOCK_TIMEOUT, int, "--lock-timeout"
+    )
+
+    if wpm <= 0 or not math.isfinite(wpm):
+        raise ValueError(f"--wpm must be > 0 (got {wpm})")
+    if max_chunk_words < 1:
+        raise ValueError(f"--max-chunk-words must be >= 1 (got {max_chunk_words})")
+    if safe_max_frames < 1:
+        raise ValueError(f"--safe-max-frames must be >= 1 (got {safe_max_frames})")
+    if pause_ms < 0:
+        raise ValueError(f"--pause-ms must be >= 0 (got {pause_ms})")
+    if lock_timeout < 0:
+        raise ValueError(f"--lock-timeout must be >= 0 (got {lock_timeout})")
+
+    if args.no_lock:
+        lock_file: Optional[str] = None
+    elif args.lock_file is not None:
+        lock_file = args.lock_file or None
+    elif "ZONOS3_LOCK_FILE" in os.environ:
+        lock_file = os.environ["ZONOS3_LOCK_FILE"] or None
+    else:
+        lock_file = DEFAULT_LOCK_FILE
+
+    return {
+        "wpm": wpm,
+        "speaking_rate": speaking_rate,
+        "cfg_scale": cfg_scale,
+        "seed": seed,
+        "max_chunk_words": max_chunk_words,
+        "safe_max_frames": safe_max_frames,
+        "pause_ms": pause_ms,
+        "lock_file": lock_file,
+        "lock_timeout": lock_timeout,
+        "embedding": args.embedding if args.embedding is not None else os.environ.get("ZONOS3_EMBEDDING"),
+        "fallback_cmd": args.fallback_cmd if args.fallback_cmd is not None else os.environ.get("ZONOS3_FALLBACK_CMD"),
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     try:
+        opts = resolve_and_validate_options(args)
         text = read_input_text(args).strip()
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -615,12 +756,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("error: input text is empty.", file=sys.stderr)
         return 2
 
+    wpm = float(opts["wpm"])
+    max_chunk_words = int(opts["max_chunk_words"])
+    safe_max_frames = int(opts["safe_max_frames"])
+
     if args.dry_run:
         plan = build_plan(
             text,
-            wpm=args.wpm,
-            max_chunk_words=args.max_chunk_words,
-            safe_max_frames=args.safe_max_frames,
+            wpm=wpm,
+            max_chunk_words=max_chunk_words,
+            safe_max_frames=safe_max_frames,
         )
         if args.json:
             print(
@@ -628,8 +773,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     {
                         "total_words": count_words(text),
                         "chunk_count": len(plan),
-                        "wpm": args.wpm,
-                        "safe_max_frames": args.safe_max_frames,
+                        "wpm": wpm,
+                        "safe_max_frames": safe_max_frames,
                         "chunks": plan,
                     },
                     indent=2,
@@ -638,7 +783,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             print(
                 f"Plan: {len(plan)} chunk(s), {count_words(text)} word(s), "
-                f"wpm={args.wpm:g}, safe_max_frames={args.safe_max_frames}"
+                f"wpm={wpm:g}, safe_max_frames={safe_max_frames}"
             )
             for item in plan:
                 preview = str(item["text"])
@@ -654,37 +799,45 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("error: --out is required unless --dry-run is set.", file=sys.stderr)
         return 2
 
+    lock_file = opts["lock_file"]
+    if lock_file and shutil.which("flock") is None:
+        print(
+            "error: 'flock' not found on PATH; pass --no-lock (or set ZONOS3_LOCK_FILE=\"\") to run without locking.",
+            file=sys.stderr,
+        )
+        return 2
+
     zonos_bin = resolve_zonos_bin(args.zonos_bin)
     model_path = resolve_model_path(args.model, zonos_bin)
-    emb_path = args.embedding
+    emb_path = opts["embedding"]
+    fallback_cmd = opts["fallback_cmd"]
 
     def _fail_or_fallback(reason: str) -> int:
         print(f"[zonos3] {reason}", file=sys.stderr)
-        if args.fallback_cmd:
-            return run_fallback(args.fallback_cmd, text, args.out)
+        if fallback_cmd:
+            return run_fallback(str(fallback_cmd), text, args.out)
         return 1
 
     if not zonos_bin or not os.path.isfile(zonos_bin) or not os.access(zonos_bin, os.X_OK):
         return _fail_or_fallback(f"zonos3-cli binary not found or not executable: {zonos_bin!r}")
     if not model_path or not os.path.isfile(model_path):
         return _fail_or_fallback(f"backbone model not found: {model_path!r}")
-    if not emb_path or not os.path.isfile(emb_path) or os.path.getsize(emb_path) == 0:
+    if not emb_path or not os.path.isfile(str(emb_path)) or os.path.getsize(str(emb_path)) == 0:
         return _fail_or_fallback(f"speaker embedding not found or empty: {emb_path!r}")
 
     start_ts = time.monotonic()
-    chunks = split_chunks(text, limit=args.max_chunk_words)
-    lock_file = None if args.no_lock else args.lock_file
+    chunks = split_chunks(text, limit=max_chunk_words)
 
     runner = make_subprocess_runner(
         zonos_bin=zonos_bin,
         model_path=model_path,
-        embedding_path=emb_path,
-        speaking_rate=args.speaking_rate,
-        cfg_scale=args.cfg_scale,
-        seed=args.seed,
+        embedding_path=str(emb_path),
+        speaking_rate=float(opts["speaking_rate"]),
+        cfg_scale=float(opts["cfg_scale"]),
+        seed=int(opts["seed"]),
         use_cpu=not args.no_cpu,
-        lock_file=lock_file,
-        lock_timeout=args.lock_timeout,
+        lock_file=str(lock_file) if lock_file else None,
+        lock_timeout=int(opts["lock_timeout"]),
         verbose=args.verbose,
     )
 
@@ -694,19 +847,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                 chunks,
                 tmp_dir,
                 runner,
-                wpm=args.wpm,
-                safe_max_frames=args.safe_max_frames,
+                wpm=wpm,
+                safe_max_frames=safe_max_frames,
             )
             if not rendered_wavs:
                 return _fail_or_fallback("synthesis failed")
 
             raw_wav = os.path.join(tmp_dir, "raw.wav")
-            stitch_wavs(rendered_wavs, raw_wav, pause_ms=args.pause_ms)
+            stitch_wavs(rendered_wavs, raw_wav, pause_ms=int(opts["pause_ms"]))
             tempo = encode_final(
                 raw_wav,
                 args.out,
                 text,
-                wpm=args.wpm,
+                wpm=wpm,
                 time_fit=not args.no_time_fit,
             )
     except Exception as exc:

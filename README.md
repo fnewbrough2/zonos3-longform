@@ -18,7 +18,7 @@ Running `zonos3-cli` directly works well for short lines, but four friction poin
 - **Python 3.10+** (standard library only — no `pip install` required)
 - **`zonos3-cli`** and GGUF weights from [Zyphra/ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini) (MIT licensed; not bundled here)
 - **`ffmpeg`** and **`ffprobe`**
-- **`flock`** (from `util-linux`; optional if you pass `--no-lock`)
+- **`flock`** (from `util-linux`; optional if you pass `--no-lock` or set `ZONOS3_LOCK_FILE=""`)
 
 ## Quickstart
 
@@ -39,6 +39,8 @@ ZONOS3_BIN=/path/to/zonos3-cli \
   ./scripts/extract-embedding.sh reference.wav speaker-embedding.npy
 ```
 
+Set `ZONOS3_CPU=0` for GPU builds, or `ZONOS3_LOCK_FILE=""` on systems without `flock`.
+
 ### 3. Synthesize short or long-form speech
 
 ```bash
@@ -57,6 +59,8 @@ export ZONOS3_EMBEDDING=/path/to/speaker-embedding.npy
 cat script.txt | ./bin/zonos3-speak --out narration.wav
 ```
 
+Output format is selected by extension: `.wav` writes uncompressed PCM WAV, and any other extension encodes as MP3 (`libmp3lame -q:a 2`).
+
 Preview how a long passage will be split and budgeted without running inference:
 
 ```bash
@@ -70,25 +74,30 @@ Preview how a long passage will be split and budgeted without running inference:
 | --- | --- | --- | --- |
 | `--text TEXT` | — | — | Inline text to synthesize |
 | `--text-file PATH` | — | — | Read UTF-8 text from file (`-` for stdin) |
-| `-o, --out PATH` | — | — | Output path (`.mp3` or `.wav`; required unless `--dry-run`) |
+| `-o, --out PATH` | — | — | Output path (`.wav` for WAV; other extensions encode as MP3; required unless `--dry-run`) |
 | `--embedding PATH` | `ZONOS3_EMBEDDING` | — | Path to `.npy` speaker embedding |
-| `--zonos-bin PATH` | `ZONOS3_BIN` | `PATH` lookup | Path to `zonos3-cli` |
-| `--model PATH` | `ZONOS3_MODEL` | `../gguf/backbone-ptq.gguf` | Path to backbone GGUF relative to `--zonos-bin` or explicit |
+| `--zonos-bin PATH` | `ZONOS3_BIN` | `PATH` lookup | Path or command name for `zonos3-cli` |
+| `--model PATH` | `ZONOS3_MODEL` | `../gguf/backbone-ptq.gguf` | Path to backbone GGUF relative to `realpath(zonos3-cli)` or explicit |
 | `--no-cpu` | — | off | Omit `--cpu` for GPU builds |
-| `--wpm FLOAT` | `ZONOS3_WPM` | `140` | Target WPM for dynamic `--max` and time-fit |
+| `--wpm FLOAT` | `ZONOS3_WPM` | `140` | Target WPM for dynamic `--max` and time-fit (must be `> 0`) |
 | `--speaking-rate FLOAT` | `ZONOS3_SPEAKING_RATE` | `12.5` | Passed to `zonos3-cli --speaking-rate` |
 | `--cfg-scale FLOAT` | `ZONOS3_CFG_SCALE` | `2` | Passed to `zonos3-cli --cfg-scale` |
 | `--seed INT` | `ZONOS3_SEED` | `2` | Passed to `zonos3-cli --seed` |
-| `--max-chunk-words INT` | `ZONOS3_MAX_CHUNK_WORDS` | `100` | Word threshold for sentence-boundary splitting |
-| `--safe-max-frames INT` | `ZONOS3_SAFE_MAX_FRAMES` | `1800` | Hard upper cap on `--max` (1800 = 120s at 15 fps) |
-| `--pause-ms INT` | `ZONOS3_PAUSE_MS` | `200` | Silence inserted between stitched chunks (ms) |
+| `--max-chunk-words INT` | `ZONOS3_MAX_CHUNK_WORDS` | `100` | Word threshold for sentence-boundary splitting (`>= 1`) |
+| `--safe-max-frames INT` | `ZONOS3_SAFE_MAX_FRAMES` | `1800` | Hard upper cap on `--max` at 15 fps (`>= 1`; 1800 = 120s) |
+| `--pause-ms INT` | `ZONOS3_PAUSE_MS` | `200` | Silence inserted between stitched chunks in ms (`>= 0`) |
 | `--no-time-fit` | — | off | Skip +/-20% `atempo` WPM pacing pass |
 | `--lock-file PATH` | `ZONOS3_LOCK_FILE` | `/tmp/zonos3.lock` | `flock` file path to serialize CPU renders |
-| `--lock-timeout INT` | `ZONOS3_LOCK_TIMEOUT` | `3600` | Seconds to wait for `flock` |
+| `--lock-timeout INT` | `ZONOS3_LOCK_TIMEOUT` | `3600` | Seconds to wait for `flock` (`>= 0`) |
 | `--no-lock` | — | off | Disable `flock` locking |
 | `--fallback-cmd CMD` | `ZONOS3_FALLBACK_CMD` | — | Optional shell fallback receiving `ZONOS3_TEXT` and `ZONOS3_OUT` |
 | `--dry-run` / `--json` | — | off | Print chunking and frame plan without running `zonos3-cli` |
-| `-v, --verbose` | — | off | Log full commands to stderr |
+| `-v, --verbose` | — | off | Log shell-quoted commands to stderr |
+
+### macOS & multi-user Linux notes
+
+- **macOS:** `flock` is not installed by default on macOS. Pass `--no-lock` (or set `ZONOS3_LOCK_FILE=""` for both `zonos3-speak` and `scripts/extract-embedding.sh`), or install `flock` via Homebrew.
+- **Multi-user Linux hosts:** The default lock path `/tmp/zonos3.lock` is shared across users and may hit permission errors if another user owns it. Override it per user with `--lock-file "/tmp/zonos3-$USER.lock"` or `export ZONOS3_LOCK_FILE="/tmp/zonos3-$USER.lock"`.
 
 ## How dynamic `--max` and truncation recovery work
 

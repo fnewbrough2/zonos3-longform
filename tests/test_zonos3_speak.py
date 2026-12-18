@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT_PATH = os.path.join(REPO_ROOT, "bin", "zonos3-speak")
@@ -62,6 +63,26 @@ class TestChunking(unittest.TestCase):
         self.assertEqual(len(chunks2), 3)
         for ch in chunks2:
             self.assertLessEqual(zs.count_words(ch), 25)
+
+    def test_decimals_and_abbreviations_not_mangled(self):
+        text = (
+            "Dr. Smith measured 12.5 frames per second in the U.S.A. "
+            "at 9 a.m. for $1.2M. Next sentence."
+        )
+        sents = zs.split_sentences(text)
+        self.assertEqual(
+            sents,
+            [
+                "Dr. Smith measured 12.5 frames per second in the U.S.A. at 9 a.m. for $1.2M.",
+                "Next sentence.",
+            ],
+        )
+        chunks = zs.split_chunks(text, limit=8)
+        rejoined = " ".join(chunks)
+        for token in ("Dr. Smith", "12.5", "U.S.A.", "a.m.", "$1.2M."):
+            self.assertIn(token, rejoined)
+        for mangled in ("12. 5", "U. S. A.", "a. m.", "$1. 2M"):
+            self.assertNotIn(mangled, rejoined)
 
 
 class TestDynamicMaxFrames(unittest.TestCase):
@@ -162,6 +183,88 @@ class TestRecoveryLogic(unittest.TestCase):
                 safe_max_frames=1800,
             )
             self.assertIsNone(wavs)
+
+
+class TestEnvValidationAndResolution(unittest.TestCase):
+    def test_empty_env_does_not_crash_help(self):
+        env = os.environ.copy()
+        env["ZONOS3_WPM"] = ""
+        env["ZONOS3_SEED"] = "   "
+        proc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("usage: zonos3-speak", proc.stdout)
+
+    def test_malformed_env_exits_2_without_breaking_help(self):
+        env = os.environ.copy()
+        env["ZONOS3_WPM"] = "not-a-number"
+        help_proc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(help_proc.returncode, 0)
+
+        run_proc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--dry-run", "--text", "Hello."],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(run_proc.returncode, 2)
+        self.assertIn("ZONOS3_WPM", run_proc.stderr)
+
+    def test_numeric_bounds_validation(self):
+        invalid_cases = [
+            ["--wpm", "0"],
+            ["--wpm", "-10"],
+            ["--max-chunk-words", "0"],
+            ["--safe-max-frames", "0"],
+            ["--pause-ms", "-1"],
+            ["--lock-timeout", "-5"],
+        ]
+        for extra in invalid_cases:
+            with self.subTest(args=extra):
+                proc = subprocess.run(
+                    [sys.executable, SCRIPT_PATH, "--dry-run", "--text", "Hello.", *extra],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("error:", proc.stderr)
+
+    def test_symlinked_zonos_bin_resolves_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real_build = os.path.join(tmp, "repo", "build")
+            real_gguf = os.path.join(tmp, "repo", "gguf")
+            link_dir = os.path.join(tmp, "local_bin")
+            os.makedirs(real_build)
+            os.makedirs(real_gguf)
+            os.makedirs(link_dir)
+
+            real_cli = os.path.join(real_build, "zonos3-cli")
+            model_file = os.path.join(real_gguf, "backbone-ptq.gguf")
+            link_cli = os.path.join(link_dir, "zonos3-cli")
+
+            with open(real_cli, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(real_cli, 0o755)
+            with open(model_file, "wb") as f:
+                f.write(b"GGUF")
+            os.symlink(real_cli, link_cli)
+
+            resolved = zs.resolve_model_path(None, link_cli)
+            self.assertEqual(resolved, os.path.realpath(model_file))
+
+    def test_missing_flock_exits_2_with_friendly_message(self):
+        with mock.patch.object(zs.shutil, "which", side_effect=lambda name: None if name == "flock" else "/bin/true"):
+            rc = zs.main(["--text", "Hello.", "--out", "/tmp/unused.mp3"])
+            self.assertEqual(rc, 2)
 
 
 class TestDryRunCLI(unittest.TestCase):
