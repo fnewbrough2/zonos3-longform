@@ -352,6 +352,15 @@ class TestPronunciationLexicon(unittest.TestCase):
         out = zs.apply_lexicon(normal_english, cs, ci, normalize_numbers=True)
         self.assertEqual(out, normal_english)
 
+    def test_two_letter_acronyms_not_hyphenated(self):
+        bp = zs.builtin_tech_lexicon_path()
+        cs, ci, _ = zs.load_lexicons([bp], engine="zonos3")
+        sample = "Our AI platform helps the VP review BI, ML, UI, and UX."
+        out = zs.apply_lexicon(sample, cs, ci, normalize_numbers=True)
+        self.assertEqual(out, sample)
+        for bad in ("A-I", "B-I", "M-L", "U-I", "U-X", "V-P"):
+            self.assertNotIn(bad, out)
+
     def test_currency_units_and_fiscal_years(self):
         text = (
             "We run 24/7 with $1.2M ARR, $500K OpEx, $2.5B TAM in FY26 Q3, "
