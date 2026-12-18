@@ -1,0 +1,12 @@
+# Voice assets, embeddings, and model weights
+*.npy
+*.wav
+*.mp3
+*.gguf
+
+# Working directories and Python caches
+work/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

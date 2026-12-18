@@ -1,0 +1,114 @@
+# zonos3-longform
+
+A standalone, zero-dependency Python 3 CLI wrapper for [Zyphra's ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini) (`zonos3-cli`) that makes local long-form voice synthesis reliable.
+
+## Why this exists
+
+Running `zonos3-cli` directly works well for short lines, but four friction points show up quickly in real usage:
+
+1. **Silent 30-second cutoffs:** `zonos3-cli` defaults to `--max 450` (30 seconds at 15 fps), quietly cutting off longer paragraphs.
+2. **Unchecked truncation:** When generation hits `--max` instead of stopping naturally, `zonos3-cli` logs `eos_frame=-1` and still exits 0.
+3. **No long-form chunking:** Multi-paragraph inputs need sentence-boundary splitting and clean `ffmpeg` stitching with natural pauses.
+4. **CPU contention & resilience:** Concurrent CPU renders thrash without a lock, and batch jobs benefit from an optional fallback hook.
+
+`zonos3-longform` wraps `zonos3-cli` with dynamic `--max` frame budgeting, `eos_frame=-1` truncation detection and recovery, automatic sentence-boundary chunking + `ffmpeg` stitching, `flock` concurrency locking, and an optional fallback command.
+
+## Requirements
+
+- **Python 3.10+** (standard library only — no `pip install` required)
+- **`zonos3-cli`** and GGUF weights from [Zyphra/ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini) (MIT licensed; not bundled here)
+- **`ffmpeg`** and **`ffprobe`**
+- **`flock`** (from `util-linux`; optional if you pass `--no-lock`)
+
+## Quickstart
+
+### 1. Build `zonos3-cli` and download weights
+
+Follow the upstream instructions in [Zyphra/ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini) to build `servers/ggml/build/zonos3-cli` and place `backbone-ptq.gguf`, `spk-encoder.gguf`, and `zac-keep2.gguf` in `servers/ggml/gguf/`.
+
+### 2. Create a reusable speaker embedding (`.npy`)
+
+Prepare a clean 20–30 second, 24 kHz mono reference clip (`reference.wav`) of a voice you have permission to clone, then extract its 192-d embedding once:
+
+```bash
+# Optional: resample any clean clip to 24 kHz mono WAV
+ffmpeg -y -i input.wav -ac 1 -ar 24000 reference.wav
+
+# Extract the reusable .npy embedding (takes ~40-60s on CPU)
+ZONOS3_BIN=/path/to/zonos3-cli \
+  ./scripts/extract-embedding.sh reference.wav speaker-embedding.npy
+```
+
+### 3. Synthesize short or long-form speech
+
+```bash
+# Basic usage with CLI flags
+./bin/zonos3-speak \
+  --zonos-bin /path/to/zonos3-cli \
+  --embedding speaker-embedding.npy \
+  --text "Hello! This wrapper estimates frame budgets dynamically and chunks long passages automatically." \
+  --out output.mp3
+
+# From a file or stdin, configured via environment variables
+export ZONOS3_BIN=/path/to/zonos3-cli
+export ZONOS3_EMBEDDING=/path/to/speaker-embedding.npy
+
+./bin/zonos3-speak --text-file script.txt --out narration.mp3
+cat script.txt | ./bin/zonos3-speak --out narration.wav
+```
+
+Preview how a long passage will be split and budgeted without running inference:
+
+```bash
+./bin/zonos3-speak --text-file script.txt --dry-run
+./bin/zonos3-speak --text-file script.txt --dry-run --json
+```
+
+## CLI Reference
+
+| Flag | Env var | Default | Description |
+| --- | --- | --- | --- |
+| `--text TEXT` | — | — | Inline text to synthesize |
+| `--text-file PATH` | — | — | Read UTF-8 text from file (`-` for stdin) |
+| `-o, --out PATH` | — | — | Output path (`.mp3` or `.wav`; required unless `--dry-run`) |
+| `--embedding PATH` | `ZONOS3_EMBEDDING` | — | Path to `.npy` speaker embedding |
+| `--zonos-bin PATH` | `ZONOS3_BIN` | `PATH` lookup | Path to `zonos3-cli` |
+| `--model PATH` | `ZONOS3_MODEL` | `../gguf/backbone-ptq.gguf` | Path to backbone GGUF relative to `--zonos-bin` or explicit |
+| `--no-cpu` | — | off | Omit `--cpu` for GPU builds |
+| `--wpm FLOAT` | `ZONOS3_WPM` | `140` | Target WPM for dynamic `--max` and time-fit |
+| `--speaking-rate FLOAT` | `ZONOS3_SPEAKING_RATE` | `12.5` | Passed to `zonos3-cli --speaking-rate` |
+| `--cfg-scale FLOAT` | `ZONOS3_CFG_SCALE` | `2` | Passed to `zonos3-cli --cfg-scale` |
+| `--seed INT` | `ZONOS3_SEED` | `2` | Passed to `zonos3-cli --seed` |
+| `--max-chunk-words INT` | `ZONOS3_MAX_CHUNK_WORDS` | `100` | Word threshold for sentence-boundary splitting |
+| `--safe-max-frames INT` | `ZONOS3_SAFE_MAX_FRAMES` | `1800` | Hard upper cap on `--max` (1800 = 120s at 15 fps) |
+| `--pause-ms INT` | `ZONOS3_PAUSE_MS` | `200` | Silence inserted between stitched chunks (ms) |
+| `--no-time-fit` | — | off | Skip +/-20% `atempo` WPM pacing pass |
+| `--lock-file PATH` | `ZONOS3_LOCK_FILE` | `/tmp/zonos3.lock` | `flock` file path to serialize CPU renders |
+| `--lock-timeout INT` | `ZONOS3_LOCK_TIMEOUT` | `3600` | Seconds to wait for `flock` |
+| `--no-lock` | — | off | Disable `flock` locking |
+| `--fallback-cmd CMD` | `ZONOS3_FALLBACK_CMD` | — | Optional shell fallback receiving `ZONOS3_TEXT` and `ZONOS3_OUT` |
+| `--dry-run` / `--json` | — | off | Print chunking and frame plan without running `zonos3-cli` |
+| `-v, --verbose` | — | off | Log full commands to stderr |
+
+## How dynamic `--max` and truncation recovery work
+
+ZONOS3-Mini generates audio at **15 frames per second**, and stops automatically as soon as it emits end-of-speech (`eos_frame`). Because `--max` is a ceiling rather than a forced duration, `zonos3-speak` computes:
+
+```text
+est_seconds = (words / WPM) * 60
+max_frames  = clamp(ceil((est_seconds * 1.6 + 6) * 15), 300, safe_max_frames)
+```
+
+- **Safety margin:** 1.6x estimated duration plus a 6-second pause buffer, floored at 300 frames (20s) and capped at `safe_max_frames` (default `1800` = 120s, safely below `backbone-ptq.gguf`'s `32768` context window).
+- **Truncation detection:** After each chunk, `zonos3-speak` parses `tts: <N> frames, eos_frame=<E>` from `zonos3-cli`'s log.
+- **Automatic recovery:** If `eos_frame == -1`, it retries once at `min(safe_max_frames, ceil(max_frames * 1.5))`. If it still hits the ceiling (and the chunk has at least 8 words, up to depth 2), it splits the chunk in half and renders each half before stitching.
+
+## Running tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Upstream ZONOS3-Mini is copyright Zyphra, Inc. and licensed under the MIT License.
