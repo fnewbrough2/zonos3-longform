@@ -1,17 +1,19 @@
 # zonos3-longform
 
-A standalone, zero-dependency Python 3 CLI wrapper for [Zyphra's ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini) (`zonos3-cli`) that makes local long-form voice synthesis reliable.
+A standalone, zero-dependency Python 3 CLI wrapper for [Zyphra's ZONOS3-Mini](https://github.com/Zyphra/ZONOS3-Mini) (`zonos3-cli`) that makes local long-form voice synthesis reliable, accurately pronounced, and natural-sounding.
 
 ## Why this exists
 
-Running `zonos3-cli` directly works well for short lines, but four friction points show up quickly in real usage:
+Running `zonos3-cli` directly works well for short lines, but several friction points show up quickly in real usage:
 
 1. **Silent 30-second cutoffs:** `zonos3-cli` defaults to `--max 450` (30 seconds at 15 fps), quietly cutting off longer paragraphs.
 2. **Unchecked truncation:** When generation hits `--max` instead of stopping naturally, `zonos3-cli` logs `eos_frame=-1` and still exits 0.
 3. **No long-form chunking:** Multi-paragraph inputs need sentence-boundary splitting and clean `ffmpeg` stitching with natural pauses.
-4. **CPU contention & resilience:** Concurrent CPU renders thrash without a lock, and batch jobs benefit from an optional fallback hook.
+4. **Acronym & shorthand slips:** Technical acronyms (`SQL`, `Kubernetes`, `EBITDA`, `gRPC`) and shorthand (`$1.2M`, `FY26`, `150ms`, `24/7`) often mispronounce without a word-boundary-safe lexicon.
+5. **Stiff delivery:** Rigid WPM `atempo` clamping and high `--cfg-scale` flatten natural cadence and pauses.
+6. **CPU contention & resilience:** Concurrent CPU renders thrash without a lock, and batch jobs benefit from an optional fallback hook.
 
-`zonos3-longform` wraps `zonos3-cli` with dynamic `--max` frame budgeting, `eos_frame=-1` truncation detection and recovery, automatic sentence-boundary chunking + `ffmpeg` stitching, `flock` concurrency locking, and an optional fallback command.
+`zonos3-longform` wraps `zonos3-cli` with dynamic `--max` frame budgeting, `eos_frame=-1` truncation detection and recovery, automatic sentence-boundary chunking + `ffmpeg` stitching, case-aware pronunciation lexicons, expressive/conversational delivery presets, `flock` concurrency locking, and an optional fallback command.
 
 ## Requirements
 
@@ -48,7 +50,9 @@ Set `ZONOS3_CPU=0` for GPU builds, or `ZONOS3_LOCK_FILE=""` on systems without `
 ./bin/zonos3-speak \
   --zonos-bin /path/to/zonos3-cli \
   --embedding speaker-embedding.npy \
-  --text "Hello! This wrapper estimates frame budgets dynamically and chunks long passages automatically." \
+  --style conversational \
+  --builtin-tech-lexicon \
+  --text "Our Kubernetes APIs cut SQL latency to 150ms and saved \$1.2M in FY26." \
   --out output.mp3
 
 # From a file or stdin, configured via environment variables
@@ -61,12 +65,33 @@ cat script.txt | ./bin/zonos3-speak --out narration.wav
 
 Output format is selected by extension: `.wav` writes uncompressed PCM WAV, and any other extension encodes as MP3 (`libmp3lame -q:a 2`).
 
-Preview how a long passage will be split and budgeted without running inference:
+Preview how a long passage will be normalized, split, and budgeted without running inference:
 
 ```bash
-./bin/zonos3-speak --text-file script.txt --dry-run
-./bin/zonos3-speak --text-file script.txt --dry-run --json
+./bin/zonos3-speak --text-file script.txt --builtin-tech-lexicon --style conversational --dry-run
+./bin/zonos3-speak --text-file script.txt --builtin-tech-lexicon --dry-run --json
 ```
+
+## Pronunciation Lexicons (`--lexicon` & `--builtin-tech-lexicon`)
+
+Keep your scripts written in normal English and let `zonos3-speak` normalize acronyms, proper nouns, and shorthand right before synthesis:
+
+- **Built-in technical & enterprise lexicon:** Pass `--builtin-tech-lexicon` to load [`lexicons/tech-acronyms.json`](lexicons/tech-acronyms.json), covering 100+ Data/Cloud/DevOps/AI acronyms (`SQL`, `PostgreSQL`, `Kubernetes`, `gRPC`, `GGUF`, `CI/CD`, `nginx`, `kubectl`), Enterprise/Finance terms (`TCO`, `ROI`, `EBITDA`, `CAGR`, `OpEx`, `CapEx`, `KPIs`, `CISO`), and number/unit shorthand (`$1.2M`, `FY26`, `Q3`, `150ms`, `44.1 kHz`, `10Gbps`, `24/7`, `3.5x`).
+- **Custom lexicons:** Pass `--lexicon path/to/custom.json` (repeatable; or set `ZONOS3_LEXICON=a.json:b.json`). Later files override earlier ones, and `--builtin-tech-lexicon` loads first so your custom file can override any built-in term. See [`examples/pronunciations.example.json`](examples/pronunciations.example.json) for the JSON schema (`case_sensitive`, `case_insensitive`, `normalize_numbers`, and optional per-engine overrides).
+- **Word-boundary & case safety:** Short uppercase acronyms (`SQL`, `AI`, `UI`, `BI`, `VP`, `TB`) use strict case-sensitive boundary matching so ordinary English words like `said`, `arms`, `table`, `apiary`, or `urban` are never touched.
+- **Number/unit expansion:** Enabled by default when a lexicon is active; pass `--no-number-norm` to turn it off.
+
+## Delivery Styles (`--style`)
+
+Use `--style` (or `ZONOS3_STYLE`) to trade off literal tightness against natural cadence. Explicit `--cfg-scale` or `--speaking-rate` flags always override the preset.
+
+| Style | `--cfg-scale` | `--speaking-rate` | WPM `atempo` pacing | Best for |
+| --- | --- | --- | --- | --- |
+| `neutral` *(default)* | `2.0` | `12.5` | Rigid fit to target WPM (`0.80x–1.20x`) | Backward-compatible, uniform narration |
+| `conversational` | `1.5` | `13.5` | Soft band (`0.85x–1.20x` untouched at `1.0x`) | Natural briefings, updates, spoken replies |
+| `expressive` | `1.3` | `11.5` | Wide soft band (`0.75x–1.30x` untouched at `1.0x`) | Dramatic readings, storytelling, theatrical beats |
+
+**Writing for the ear:** Even more than audio parameters, phrasing drives natural delivery. Favor shorter sentences, everyday contractions (*"we're"*, *"it's"*, *"don't"*), varied sentence length, and punctuation that mirrors real breath pauses instead of dense memo prose.
 
 ## CLI Reference
 
@@ -79,14 +104,22 @@ Preview how a long passage will be split and budgeted without running inference:
 | `--zonos-bin PATH` | `ZONOS3_BIN` | `PATH` lookup | Path or command name for `zonos3-cli` |
 | `--model PATH` | `ZONOS3_MODEL` | `../gguf/backbone-ptq.gguf` | Path to backbone GGUF relative to `realpath(zonos3-cli)` or explicit |
 | `--no-cpu` | — | off | Omit `--cpu` for GPU builds |
+| `--style STYLE` | `ZONOS3_STYLE` | `neutral` | Delivery preset: `neutral`, `conversational`, or `expressive` |
+| `--lexicon PATH` | `ZONOS3_LEXICON` | — | JSON pronunciation lexicon (repeatable; env supports `:`-separated paths) |
+| `--builtin-tech-lexicon` | — | off | Load bundled `lexicons/tech-acronyms.json` before `--lexicon` files |
+| `--no-number-norm` | — | off | Disable currency, unit, and fiscal-year expansion |
 | `--wpm FLOAT` | `ZONOS3_WPM` | `140` | Target WPM for dynamic `--max` and time-fit (must be `> 0`) |
-| `--speaking-rate FLOAT` | `ZONOS3_SPEAKING_RATE` | `12.5` | Passed to `zonos3-cli --speaking-rate` |
-| `--cfg-scale FLOAT` | `ZONOS3_CFG_SCALE` | `2` | Passed to `zonos3-cli --cfg-scale` |
+| `--speaking-rate FLOAT` | `ZONOS3_SPEAKING_RATE` | preset (`12.5`) | Passed to `zonos3-cli --speaking-rate` (must be `> 0`) |
+| `--cfg-scale FLOAT` | `ZONOS3_CFG_SCALE` | preset (`2`) | Passed to `zonos3-cli --cfg-scale` (must be `>= 0`) |
+| `--loudness FLOAT` | `ZONOS3_LOUDNESS` | unset | Optional `zonos3-cli --loudness` LUFS conditioning value |
+| `--fmax FLOAT` | `ZONOS3_FMAX` | unset | Optional `zonos3-cli --fmax` Hz conditioning value (`> 0`) |
+| `--silence-prefill INT` | `ZONOS3_SILENCE_PREFILL` | unset | Optional `zonos3-cli --silence-prefill` codec-silence frames (`>= 0`) |
+| `--headroom-db FLOAT` | `ZONOS3_HEADROOM_DB` | unset | Optional `zonos3-cli --headroom-db` attenuation (`0..24`) |
 | `--seed INT` | `ZONOS3_SEED` | `2` | Passed to `zonos3-cli --seed` |
 | `--max-chunk-words INT` | `ZONOS3_MAX_CHUNK_WORDS` | `100` | Word threshold for sentence-boundary splitting (`>= 1`) |
 | `--safe-max-frames INT` | `ZONOS3_SAFE_MAX_FRAMES` | `1800` | Hard upper cap on `--max` at 15 fps (`>= 1`; 1800 = 120s) |
 | `--pause-ms INT` | `ZONOS3_PAUSE_MS` | `200` | Silence inserted between stitched chunks in ms (`>= 0`) |
-| `--no-time-fit` | — | off | Skip +/-20% `atempo` WPM pacing pass |
+| `--no-time-fit` | — | off | Disable `atempo` WPM pacing pass completely |
 | `--lock-file PATH` | `ZONOS3_LOCK_FILE` | `/tmp/zonos3.lock` | `flock` file path to serialize CPU renders |
 | `--lock-timeout INT` | `ZONOS3_LOCK_TIMEOUT` | `3600` | Seconds to wait for `flock` (`>= 0`) |
 | `--no-lock` | — | off | Disable `flock` locking |

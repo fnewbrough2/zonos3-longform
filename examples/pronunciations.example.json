@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "description": "Example custom pronunciation lexicon for zonos3-speak.",
+  "normalize_numbers": true,
+  "case_sensitive": {
+    "SQL": "sequel",
+    "ZONOS3": "Zoe-nos three"
+  },
+  "case_insensitive": {
+    "Kubernetes": "Koo-ber-net-eez",
+    "PostgreSQL": "Post-gres-Q-L",
+    "PyTorch": "Pie-Torch"
+  }
+}

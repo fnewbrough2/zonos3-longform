@@ -310,5 +310,171 @@ class TestDryRunCLI(unittest.TestCase):
         self.assertIn("--max=300", proc.stdout)
 
 
+class TestPronunciationLexicon(unittest.TestCase):
+    def test_builtin_tech_lexicon_exists_and_normalizes(self):
+        bp = zs.builtin_tech_lexicon_path()
+        self.assertTrue(os.path.isfile(bp))
+        cs, ci, norm_nums = zs.load_lexicons([bp], engine="zonos3")
+        self.assertTrue(norm_nums)
+
+        sample = (
+            "Our Kubernetes APIs run PostgreSQL, SQL, NoSQL, gRPC, and CI/CD "
+            "on AWS with nginx and kubectl for TCO, ROI, EBITDA, and KPIs."
+        )
+        out = zs.apply_lexicon(sample, cs, ci, normalize_numbers=True)
+        for expected in (
+            "Koo-ber-net-eez",
+            "A-P-Is",
+            "Post-gres-Q-L",
+            "sequel",
+            "no sequel",
+            "G-R-P-C",
+            "C-I C-D",
+            "A-W-S",
+            "engine-X",
+            "kube-control",
+            "T-C-O",
+            "R-O-I",
+            "ee-bit-dah",
+            "K-P-Is",
+        ):
+            self.assertIn(expected, out)
+
+    def test_case_sensitivity_and_no_false_positives(self):
+        bp = zs.builtin_tech_lexicon_path()
+        cs, ci, _ = zs.load_lexicons([bp], engine="zonos3")
+        normal_english = (
+            "She said her arms rested on the table near the urban apiary, "
+            "while ai, ui, ux, bi, ml, vp, fy, tb, and rest stayed lowercase."
+        )
+        out = zs.apply_lexicon(normal_english, cs, ci, normalize_numbers=True)
+        self.assertEqual(out, normal_english)
+
+    def test_currency_units_and_fiscal_years(self):
+        text = (
+            "We run 24/7 with $1.2M ARR, $500K OpEx, $2.5B TAM in FY26 Q3, "
+            "3.5x faster at 150ms, 44.1 kHz, 10Gbps, 100Mbps, 2 TB, and 15 fps."
+        )
+        out = zs.normalize_numbers_and_units(text)
+        for expected in (
+            "twenty-four seven",
+            "1.2 million dollars",
+            "500 thousand dollars",
+            "2.5 billion dollars",
+            "fiscal year twenty-six",
+            "Q 3",
+            "3.5 times",
+            "150 milliseconds",
+            "44.1 kilohertz",
+            "10 gigabits per second",
+            "100 megabits per second",
+            "2 terabytes",
+            "15 frames per second",
+        ):
+            self.assertIn(expected, out)
+
+    def test_cli_builtin_lexicon_override_and_no_number_norm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_path = os.path.join(tmp, "custom.json")
+            with open(custom_path, "w", encoding="utf-8") as fh:
+                json.dump({"case_sensitive": {"SQL": "S-Q-L"}}, fh)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    SCRIPT_PATH,
+                    "--builtin-tech-lexicon",
+                    "--lexicon",
+                    custom_path,
+                    "--no-number-norm",
+                    "--text",
+                    "SQL costs $1.2M on Kubernetes.",
+                    "--dry-run",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            data = json.loads(proc.stdout)
+            chunk_text = data["chunks"][0]["text"]
+            self.assertIn("S-Q-L", chunk_text)
+            self.assertIn("Koo-ber-net-eez", chunk_text)
+            self.assertIn("$1.2M", chunk_text)
+
+
+class TestStylesAndConditioning(unittest.TestCase):
+    def test_style_presets_and_explicit_override(self):
+        parser = zs.build_arg_parser()
+
+        conv = zs.resolve_and_validate_options(parser.parse_args(["--style", "conversational"]))
+        self.assertEqual(conv["style"], "conversational")
+        self.assertEqual(conv["cfg_scale"], 1.5)
+        self.assertEqual(conv["speaking_rate"], 13.5)
+        self.assertEqual(conv["soft_band"], (0.85, 1.20))
+
+        expr = zs.resolve_and_validate_options(parser.parse_args(["--style", "expressive"]))
+        self.assertEqual(expr["style"], "expressive")
+        self.assertEqual(expr["cfg_scale"], 1.3)
+        self.assertEqual(expr["speaking_rate"], 11.5)
+        self.assertEqual(expr["soft_band"], (0.75, 1.30))
+
+        override = zs.resolve_and_validate_options(
+            parser.parse_args(["--style", "expressive", "--cfg-scale", "1.8", "--speaking-rate", "12.0"])
+        )
+        self.assertEqual(override["cfg_scale"], 1.8)
+        self.assertEqual(override["speaking_rate"], 12.0)
+
+    def test_soft_band_pacing(self):
+        # 14 words at 140 WPM -> target = 6.0s
+        text = " ".join(f"word{i}" for i in range(14))
+        # Rigid mode always nudges 6.6s (ratio 1.1) to 1.1
+        self.assertAlmostEqual(zs.calc_tempo(text, 6.6, wpm=140.0, soft_band=None), 1.1, places=4)
+        # Soft band [0.85, 1.20] leaves 6.6s (ratio 1.1) untouched at 1.0
+        self.assertEqual(zs.calc_tempo(text, 6.6, wpm=140.0, soft_band=(0.85, 1.20)), 1.0)
+        # Soft band leaves 5.4s (ratio 0.9) untouched at 1.0
+        self.assertEqual(zs.calc_tempo(text, 5.4, wpm=140.0, soft_band=(0.85, 1.20)), 1.0)
+        # Soft band gently nudges 8.4s (ratio 1.4 -> 1.4 / 1.20 = 1.1667)
+        self.assertAlmostEqual(
+            zs.calc_tempo(text, 8.4, wpm=140.0, soft_band=(0.85, 1.20)),
+            1.4 / 1.20,
+            places=4,
+        )
+
+    def test_verified_cli_conditioning_flags(self):
+        cmd = zs.build_cli_command(
+            zonos_bin="/bin/zonos3-cli",
+            model_path="/models/backbone-ptq.gguf",
+            chunk="Hello.",
+            wav_path="/tmp/out.wav",
+            embedding_path="/tmp/emb.npy",
+            max_frames=300,
+            speaking_rate=11.5,
+            cfg_scale=1.3,
+            loudness=-18.0,
+            fmax=22050.0,
+            silence_prefill=2,
+            headroom_db=3.0,
+            lock_file=None,
+        )
+        self.assertIn("--loudness", cmd)
+        self.assertIn("-18", cmd)
+        self.assertIn("--fmax", cmd)
+        self.assertIn("22050", cmd)
+        self.assertIn("--silence-prefill", cmd)
+        self.assertIn("2", cmd)
+        self.assertIn("--headroom-db", cmd)
+        self.assertIn("3", cmd)
+
+    def test_headroom_bounds_validation(self):
+        proc = subprocess.run(
+            [sys.executable, SCRIPT_PATH, "--dry-run", "--text", "Hello.", "--headroom-db", "25"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--headroom-db", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

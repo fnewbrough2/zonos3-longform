@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Long-form TTS wrapper for Zyphra's ZONOS3-Mini (zonos3-cli).
 
-Solves four common local-inference issues when running zonos3-cli:
+Solves common local-inference issues when running zonos3-cli:
   1. Dynamic --max frame estimation (15 fps) so outputs are not silently cut off
      at zonos3-cli's default 450-frame (30 s) ceiling.
   2. Automatic eos_frame=-1 truncation detection with 1.5x frame retry and
      recursive half-splitting recovery.
   3. Sentence-boundary chunking above --max-chunk-words and ffmpeg stitching
      with configurable inter-chunk pauses.
-  4. Optional flock concurrency locking and fallback command hook.
+  4. Case-aware, word-boundary-safe pronunciation lexicons (--lexicon,
+     --builtin-tech-lexicon) and currency/unit normalization.
+  5. Expressive and conversational delivery styles (--style neutral|conversational|expressive)
+     with natural soft-band pacing and verified zonos3-cli conditioning flags.
+  6. Optional flock concurrency locking and fallback command hook.
 
 Uses only the Python 3 standard library plus external CLI tools:
 zonos3-cli, ffmpeg, ffprobe, and (unless --no-lock) flock.
@@ -27,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable, Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar
 
 FPS = 15.0
 MIN_MAX_FRAMES = 300
@@ -40,6 +44,28 @@ DEFAULT_SAFE_MAX_FRAMES = 1800
 DEFAULT_PAUSE_MS = 200
 DEFAULT_LOCK_FILE = "/tmp/zonos3.lock"
 DEFAULT_LOCK_TIMEOUT = 3600
+DEFAULT_STYLE = "neutral"
+
+STYLE_PRESETS: dict[str, dict[str, Any]] = {
+    "neutral": {
+        "cfg_scale": 2.0,
+        "speaking_rate": 12.5,
+        "pacing": "rigid",
+        "soft_band": None,
+    },
+    "conversational": {
+        "cfg_scale": 1.5,
+        "speaking_rate": 13.5,
+        "pacing": "soft",
+        "soft_band": (0.85, 1.20),
+    },
+    "expressive": {
+        "cfg_scale": 1.3,
+        "speaking_rate": 11.5,
+        "pacing": "soft",
+        "soft_band": (0.75, 1.30),
+    },
+}
 
 WORD_RE = re.compile(r"\b[\w]+(?:['’-][\w]+)*\b")
 EOS_RE = re.compile(r"tts:\s*(\d+)\s+frames,\s*eos_frame=(-?\d+)")
@@ -65,7 +91,158 @@ ABBREVIATIONS = frozenset(
     }
 )
 
+_ONES = (
+    "zero", "one", "two", "three", "four",
+    "five", "six", "seven", "eight", "nine",
+)
+_TEENS = (
+    "ten", "eleven", "twelve", "thirteen", "fourteen",
+    "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+)
+_TENS = (
+    "", "", "twenty", "thirty", "forty",
+    "fifty", "sixty", "seventy", "eighty", "ninety",
+)
+_CURRENCY_SCALE = {
+    "k": "thousand",
+    "m": "million",
+    "b": "billion",
+    "t": "trillion",
+}
+
+_UNIT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(?<![A-Za-z0-9_])24/7(?![A-Za-z0-9_])"), "twenty-four seven"),
+    (re.compile(r"\$(\d+(?:\.\d+)?)\s*([KMBTkmbt])(?![A-Za-z0-9_])"), "__CURRENCY__"),
+    (re.compile(r"(?<![A-Za-z0-9_])FY\s?(\d{2})(?![A-Za-z0-9_])"), "__FY2__"),
+    (re.compile(r"(?<![A-Za-z0-9_])FY\s?(\d{4})(?![A-Za-z0-9_])"), r"fiscal year \1"),
+    (re.compile(r"(?<![A-Za-z0-9_])Q([1-4])(?![A-Za-z0-9_])"), r"Q \1"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)x(?![A-Za-z0-9_])"), r"\1 times"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*ms(?![A-Za-z0-9_])"), r"\1 milliseconds"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*kHz(?![A-Za-z0-9_])", re.IGNORECASE), r"\1 kilohertz"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*Hz(?![A-Za-z0-9_])"), r"\1 hertz"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*Gbps(?![A-Za-z0-9_])"), r"\1 gigabits per second"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*Mbps(?![A-Za-z0-9_])"), r"\1 megabits per second"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*Kbps(?![A-Za-z0-9_])"), r"\1 kilobits per second"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*PB(?![A-Za-z0-9_])"), r"\1 petabytes"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*TB(?![A-Za-z0-9_])"), r"\1 terabytes"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*GB(?![A-Za-z0-9_])"), r"\1 gigabytes"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*MB(?![A-Za-z0-9_])"), r"\1 megabytes"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*KB(?![A-Za-z0-9_])"), r"\1 kilobytes"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*fps(?![A-Za-z0-9_])", re.IGNORECASE), r"\1 frames per second"),
+    (re.compile(r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*WPM(?![A-Za-z0-9_])"), r"\1 words per minute"),
+]
+
 T = TypeVar("T")
+
+
+def _two_digit_words(n: int) -> str:
+    if n < 10:
+        return f"oh {_ONES[n]}" if n > 0 else "zero"
+    if n < 20:
+        return _TEENS[n - 10]
+    t, o = divmod(n, 10)
+    return _TENS[t] if o == 0 else f"{_TENS[t]}-{_ONES[o]}"
+
+
+def normalize_numbers_and_units(text: str) -> str:
+    """Expand common currency, fiscal-year, quarter, multiplier, and unit shorthand."""
+    out = text
+    for pat, repl in _UNIT_PATTERNS:
+        if repl == "__CURRENCY__":
+            out = pat.sub(
+                lambda m: f"{m.group(1)} {_CURRENCY_SCALE[m.group(2).lower()]} dollars",
+                out,
+            )
+        elif repl == "__FY2__":
+            out = pat.sub(
+                lambda m: f"fiscal year {_two_digit_words(int(m.group(1)))}",
+                out,
+            )
+        else:
+            out = pat.sub(repl, out)
+    return out
+
+
+def _is_case_sensitive_key(key: str) -> bool:
+    letters = [c for c in key if c.isalpha()]
+    if not letters:
+        return True
+    if all(c.isupper() for c in letters):
+        return True
+    if any(c.isupper() for c in letters[1:]):
+        return True
+    return False
+
+
+def builtin_tech_lexicon_path() -> str:
+    """Return path to bundled lexicons/tech-acronyms.json next to this repo."""
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    return os.path.normpath(os.path.join(script_dir, "..", "lexicons", "tech-acronyms.json"))
+
+
+def load_lexicons(
+    paths: list[str],
+    engine: Optional[str] = "zonos3",
+) -> tuple[dict[str, str], dict[str, str], bool]:
+    """Load and merge one or more JSON pronunciation lexicon files."""
+    cs: dict[str, str] = {}
+    ci: dict[str, str] = {}
+    norm_nums = True
+    for path in paths:
+        with open(path, "r", encoding="utf-8") as fh:
+            data: dict[str, Any] = json.load(fh)
+        if not isinstance(data, dict):
+            raise ValueError(f"lexicon {path!r} must be a JSON object")
+        if "normalize_numbers" in data:
+            norm_nums = bool(data["normalize_numbers"])
+        for k, v in (data.get("replacements") or {}).items():
+            if _is_case_sensitive_key(k):
+                cs[k] = str(v)
+            else:
+                ci[k] = str(v)
+        for k, v in (data.get("case_sensitive") or {}).items():
+            cs[k] = str(v)
+        for k, v in (data.get("case_insensitive") or {}).items():
+            ci[k] = str(v)
+        if engine and isinstance(data.get("engines"), dict):
+            eng_cfg = data["engines"].get(engine)
+            if isinstance(eng_cfg, dict):
+                for k, v in (eng_cfg.get("replacements") or {}).items():
+                    if _is_case_sensitive_key(k):
+                        cs[k] = str(v)
+                    else:
+                        ci[k] = str(v)
+                for k, v in (eng_cfg.get("case_sensitive") or {}).items():
+                    cs[k] = str(v)
+                for k, v in (eng_cfg.get("case_insensitive") or {}).items():
+                    ci[k] = str(v)
+    return cs, ci, norm_nums
+
+
+def apply_lexicon(
+    text: str,
+    case_sensitive: dict[str, str],
+    case_insensitive: dict[str, str],
+    *,
+    normalize_numbers: bool = True,
+) -> str:
+    """Apply number normalization and word-boundary-safe pronunciation replacements."""
+    out = normalize_numbers_and_units(text) if normalize_numbers else text
+    if case_sensitive:
+        keys = sorted(case_sensitive.keys(), key=len, reverse=True)
+        pat = re.compile(
+            r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(k) for k in keys) + r")(?![A-Za-z0-9_])"
+        )
+        out = pat.sub(lambda m: case_sensitive[m.group(1)], out)
+    if case_insensitive:
+        lower_map = {k.lower(): v for k, v in case_insensitive.items()}
+        keys = sorted(case_insensitive.keys(), key=len, reverse=True)
+        pat = re.compile(
+            r"(?<![A-Za-z0-9_])(" + "|".join(re.escape(k) for k in keys) + r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+        out = pat.sub(lambda m: lower_map[m.group(1).lower()], out)
+    return out
 
 
 def count_words(text: str) -> int:
@@ -191,11 +368,30 @@ def parse_eos_log(log_text: str) -> tuple[int, int]:
     return (int(m.group(1)), int(m.group(2)))
 
 
-def calc_tempo(text: str, duration_sec: float, wpm: float = DEFAULT_WPM) -> float:
-    """Compute atempo factor to fit audio to target WPM, clamped to [0.8, 1.2]."""
+def calc_tempo(
+    text: str,
+    duration_sec: float,
+    wpm: float = DEFAULT_WPM,
+    *,
+    soft_band: Optional[tuple[float, float]] = None,
+) -> float:
+    """Compute atempo factor to fit audio to target WPM.
+
+    When soft_band is None (rigid mode), fits directly to target WPM clamped to [0.8, 1.2].
+    When soft_band=(lo, hi) is given, leaves tempo at 1.0 if duration/target is already inside
+    [lo, hi], and gently nudges outliers back toward the nearest band edge (clamped to [0.8, 1.25]).
+    """
     words = max(1, count_words(text))
     target = words * 60.0 / max(1.0, float(wpm))
-    return max(0.8, min(1.2, duration_sec / max(target, 0.1)))
+    ratio = duration_sec / max(target, 0.1)
+    if soft_band is None:
+        return max(0.8, min(1.2, ratio))
+    lo, hi = soft_band
+    if lo <= ratio <= hi:
+        return 1.0
+    if ratio < lo:
+        return max(0.8, ratio / lo)
+    return min(1.25, ratio / hi)
 
 
 def resolve_numeric_arg(
@@ -211,6 +407,24 @@ def resolve_numeric_arg(
     raw = os.environ.get(env_name)
     if raw is None or raw.strip() == "":
         return default
+    try:
+        return cast(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid value for {env_name} ({flag_name}): {raw!r}") from exc
+
+
+def resolve_optional_numeric_arg(
+    cli_val: Optional[T],
+    env_name: str,
+    cast: Callable[[str], T],
+    flag_name: str,
+) -> Optional[T]:
+    """Resolve an optional numeric CLI argument that stays None when unset."""
+    if cli_val is not None:
+        return cli_val
+    raw = os.environ.get(env_name)
+    if raw is None or raw.strip() == "":
+        return None
     try:
         return cast(raw.strip())
     except ValueError as exc:
@@ -261,6 +475,10 @@ def build_cli_command(
     use_cpu: bool = True,
     lock_file: Optional[str] = DEFAULT_LOCK_FILE,
     lock_timeout: int = DEFAULT_LOCK_TIMEOUT,
+    loudness: Optional[float] = None,
+    fmax: Optional[float] = None,
+    silence_prefill: Optional[int] = None,
+    headroom_db: Optional[float] = None,
 ) -> list[str]:
     """Build the zonos3-cli command line, optionally wrapped in flock."""
     cmd: list[str] = []
@@ -277,7 +495,7 @@ def build_cli_command(
             "--speaker-embedding",
             embedding_path,
             "--speaking-rate",
-            str(speaking_rate),
+            f"{speaking_rate:g}",
             "--cfg-scale",
             f"{cfg_scale:g}",
             "--seed",
@@ -286,6 +504,14 @@ def build_cli_command(
             str(max_frames),
         ]
     )
+    if loudness is not None:
+        cmd.extend(["--loudness", f"{loudness:g}"])
+    if fmax is not None:
+        cmd.extend(["--fmax", f"{fmax:g}"])
+    if silence_prefill is not None:
+        cmd.extend(["--silence-prefill", str(silence_prefill)])
+    if headroom_db is not None:
+        cmd.extend(["--headroom-db", f"{headroom_db:g}"])
     return cmd
 
 
@@ -303,6 +529,10 @@ def make_subprocess_runner(
     use_cpu: bool,
     lock_file: Optional[str],
     lock_timeout: int,
+    loudness: Optional[float] = None,
+    fmax: Optional[float] = None,
+    silence_prefill: Optional[int] = None,
+    headroom_db: Optional[float] = None,
     verbose: bool = False,
 ) -> RunnerFn:
     """Create a runner callable that executes zonos3-cli via subprocess."""
@@ -321,6 +551,10 @@ def make_subprocess_runner(
             use_cpu=use_cpu,
             lock_file=lock_file,
             lock_timeout=lock_timeout,
+            loudness=loudness,
+            fmax=fmax,
+            silence_prefill=silence_prefill,
+            headroom_db=headroom_db,
         )
         if verbose:
             print(f"[zonos3] exec: {shlex.join(cmd)}", file=sys.stderr)
@@ -458,8 +692,9 @@ def encode_final(
     *,
     wpm: float = DEFAULT_WPM,
     time_fit: bool = True,
+    soft_band: Optional[tuple[float, float]] = None,
 ) -> float:
-    """Apply optional WPM time-fit and limiter, then encode to WAV (.wav) or MP3."""
+    """Apply optional WPM time-fit (rigid or soft-band) and limiter, then encode to WAV or MP3."""
     dur_str = subprocess.check_output(
         [
             "ffprobe",
@@ -476,8 +711,11 @@ def encode_final(
     duration = float(dur_str)
 
     if time_fit:
-        tempo = calc_tempo(text, duration, wpm=wpm)
-        af = f"atempo={tempo:.6f},alimiter=limit=0.95:level=disabled"
+        tempo = calc_tempo(text, duration, wpm=wpm, soft_band=soft_band)
+        if abs(tempo - 1.0) < 1e-4:
+            af = "alimiter=limit=0.95:level=disabled"
+        else:
+            af = f"atempo={tempo:.6f},alimiter=limit=0.95:level=disabled"
     else:
         tempo = 1.0
         af = "alimiter=limit=0.95:level=disabled"
@@ -548,7 +786,7 @@ def build_plan(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="zonos3-speak",
-        description="Long-form ZONOS3-Mini TTS wrapper with dynamic --max, eos_frame recovery, and sentence chunking.",
+        description="Long-form ZONOS3-Mini TTS wrapper with dynamic --max, eos_frame recovery, sentence chunking, lexicons, and delivery styles.",
     )
     src = p.add_mutually_exclusive_group()
     src.add_argument("--text", help="Text to synthesize.")
@@ -576,6 +814,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Omit --cpu when calling zonos3-cli (for GPU builds).",
     )
     p.add_argument(
+        "--style",
+        choices=sorted(STYLE_PRESETS.keys()),
+        default=None,
+        help="Delivery style preset: neutral (default), conversational, or expressive (env: ZONOS3_STYLE).",
+    )
+    p.add_argument(
+        "--lexicon",
+        action="append",
+        default=None,
+        help="Path to JSON pronunciation lexicon (repeatable; env: ZONOS3_LEXICON, colon-separated).",
+    )
+    p.add_argument(
+        "--builtin-tech-lexicon",
+        action="store_true",
+        help="Load bundled lexicons/tech-acronyms.json before any --lexicon overrides.",
+    )
+    p.add_argument(
+        "--no-number-norm",
+        action="store_true",
+        help="Disable currency, unit, and fiscal-year expansion when applying lexicons.",
+    )
+    p.add_argument(
         "--wpm",
         type=float,
         default=None,
@@ -585,13 +845,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--speaking-rate",
         type=float,
         default=None,
-        help=f"ZONOS3 --speaking-rate value (env: ZONOS3_SPEAKING_RATE; default: {DEFAULT_SPEAKING_RATE:g}).",
+        help=f"ZONOS3 --speaking-rate value (env: ZONOS3_SPEAKING_RATE; defaults to --style preset, {DEFAULT_SPEAKING_RATE:g} for neutral).",
     )
     p.add_argument(
         "--cfg-scale",
         type=float,
         default=None,
-        help=f"ZONOS3 --cfg-scale value (env: ZONOS3_CFG_SCALE; default: {DEFAULT_CFG_SCALE:g}).",
+        help=f"ZONOS3 --cfg-scale value (env: ZONOS3_CFG_SCALE; defaults to --style preset, {DEFAULT_CFG_SCALE:g} for neutral).",
+    )
+    p.add_argument(
+        "--loudness",
+        type=float,
+        default=None,
+        help="Optional ZONOS3 --loudness LUFS conditioning value (env: ZONOS3_LOUDNESS).",
+    )
+    p.add_argument(
+        "--fmax",
+        type=float,
+        default=None,
+        help="Optional ZONOS3 --fmax Hz conditioning value (env: ZONOS3_FMAX).",
+    )
+    p.add_argument(
+        "--silence-prefill",
+        type=int,
+        default=None,
+        help="Optional ZONOS3 --silence-prefill frame count (env: ZONOS3_SILENCE_PREFILL).",
+    )
+    p.add_argument(
+        "--headroom-db",
+        type=float,
+        default=None,
+        help="Optional ZONOS3 --headroom-db output attenuation 0..24 (env: ZONOS3_HEADROOM_DB).",
     )
     p.add_argument(
         "--seed",
@@ -620,7 +904,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-time-fit",
         action="store_true",
-        help="Disable +/-20%% atempo WPM time-fitting.",
+        help="Disable atempo WPM time-fitting completely.",
     )
     p.add_argument(
         "--lock-file",
@@ -676,13 +960,37 @@ def read_input_text(args: argparse.Namespace) -> str:
 
 
 def resolve_and_validate_options(args: argparse.Namespace) -> dict[str, object]:
-    """Resolve env defaults and validate numeric bounds."""
+    """Resolve style presets, env defaults, lexicon paths, and validate numeric bounds."""
+    raw_style = args.style if args.style is not None else (os.environ.get("ZONOS3_STYLE") or "").strip()
+    style = raw_style if raw_style else DEFAULT_STYLE
+    if style not in STYLE_PRESETS:
+        raise ValueError(
+            f"invalid style {style!r}; expected one of: {', '.join(sorted(STYLE_PRESETS.keys()))}"
+        )
+    preset = STYLE_PRESETS[style]
+
     wpm = resolve_numeric_arg(args.wpm, "ZONOS3_WPM", DEFAULT_WPM, float, "--wpm")
     speaking_rate = resolve_numeric_arg(
-        args.speaking_rate, "ZONOS3_SPEAKING_RATE", DEFAULT_SPEAKING_RATE, float, "--speaking-rate"
+        args.speaking_rate,
+        "ZONOS3_SPEAKING_RATE",
+        float(preset["speaking_rate"]),
+        float,
+        "--speaking-rate",
     )
     cfg_scale = resolve_numeric_arg(
-        args.cfg_scale, "ZONOS3_CFG_SCALE", DEFAULT_CFG_SCALE, float, "--cfg-scale"
+        args.cfg_scale,
+        "ZONOS3_CFG_SCALE",
+        float(preset["cfg_scale"]),
+        float,
+        "--cfg-scale",
+    )
+    loudness = resolve_optional_numeric_arg(args.loudness, "ZONOS3_LOUDNESS", float, "--loudness")
+    fmax = resolve_optional_numeric_arg(args.fmax, "ZONOS3_FMAX", float, "--fmax")
+    silence_prefill = resolve_optional_numeric_arg(
+        args.silence_prefill, "ZONOS3_SILENCE_PREFILL", int, "--silence-prefill"
+    )
+    headroom_db = resolve_optional_numeric_arg(
+        args.headroom_db, "ZONOS3_HEADROOM_DB", float, "--headroom-db"
     )
     seed = resolve_numeric_arg(args.seed, "ZONOS3_SEED", DEFAULT_SEED, int, "--seed")
     max_chunk_words = resolve_numeric_arg(
@@ -708,6 +1016,18 @@ def resolve_and_validate_options(args: argparse.Namespace) -> dict[str, object]:
 
     if wpm <= 0 or not math.isfinite(wpm):
         raise ValueError(f"--wpm must be > 0 (got {wpm})")
+    if cfg_scale < 0 or not math.isfinite(cfg_scale):
+        raise ValueError(f"--cfg-scale must be finite and >= 0 (got {cfg_scale})")
+    if speaking_rate <= 0 or not math.isfinite(speaking_rate):
+        raise ValueError(f"--speaking-rate must be > 0 (got {speaking_rate})")
+    if loudness is not None and not math.isfinite(loudness):
+        raise ValueError(f"--loudness must be finite (got {loudness})")
+    if fmax is not None and (fmax <= 0 or not math.isfinite(fmax)):
+        raise ValueError(f"--fmax must be > 0 (got {fmax})")
+    if silence_prefill is not None and silence_prefill < 0:
+        raise ValueError(f"--silence-prefill must be >= 0 (got {silence_prefill})")
+    if headroom_db is not None and (headroom_db < 0 or headroom_db > 24 or not math.isfinite(headroom_db)):
+        raise ValueError(f"--headroom-db must be in 0..24 (got {headroom_db})")
     if max_chunk_words < 1:
         raise ValueError(f"--max-chunk-words must be >= 1 (got {max_chunk_words})")
     if safe_max_frames < 1:
@@ -716,6 +1036,24 @@ def resolve_and_validate_options(args: argparse.Namespace) -> dict[str, object]:
         raise ValueError(f"--pause-ms must be >= 0 (got {pause_ms})")
     if lock_timeout < 0:
         raise ValueError(f"--lock-timeout must be >= 0 (got {lock_timeout})")
+
+    lexicon_paths: list[str] = []
+    if args.builtin_tech_lexicon:
+        bp = builtin_tech_lexicon_path()
+        if not os.path.isfile(bp):
+            raise ValueError(f"built-in tech lexicon not found: {bp!r}")
+        lexicon_paths.append(bp)
+    if args.lexicon is not None:
+        for lp in args.lexicon:
+            if lp.strip():
+                lexicon_paths.append(lp.strip())
+    elif os.environ.get("ZONOS3_LEXICON"):
+        for lp in os.environ["ZONOS3_LEXICON"].split(os.pathsep):
+            if lp.strip():
+                lexicon_paths.append(lp.strip())
+    for lp in lexicon_paths:
+        if not os.path.isfile(lp):
+            raise ValueError(f"lexicon file not found: {lp!r}")
 
     if args.no_lock:
         lock_file: Optional[str] = None
@@ -727,13 +1065,20 @@ def resolve_and_validate_options(args: argparse.Namespace) -> dict[str, object]:
         lock_file = DEFAULT_LOCK_FILE
 
     return {
+        "style": style,
+        "soft_band": preset["soft_band"],
         "wpm": wpm,
         "speaking_rate": speaking_rate,
         "cfg_scale": cfg_scale,
+        "loudness": loudness,
+        "fmax": fmax,
+        "silence_prefill": silence_prefill,
+        "headroom_db": headroom_db,
         "seed": seed,
         "max_chunk_words": max_chunk_words,
         "safe_max_frames": safe_max_frames,
         "pause_ms": pause_ms,
+        "lexicon_paths": lexicon_paths,
         "lock_file": lock_file,
         "lock_timeout": lock_timeout,
         "embedding": args.embedding if args.embedding is not None else os.environ.get("ZONOS3_EMBEDDING"),
@@ -747,8 +1092,16 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         opts = resolve_and_validate_options(args)
-        text = read_input_text(args).strip()
-    except (ValueError, OSError) as exc:
+        raw_text = read_input_text(args).strip()
+        lexicon_paths = list(opts["lexicon_paths"])  # type: ignore[arg-type]
+        if lexicon_paths:
+            cs, ci, norm_nums = load_lexicons(lexicon_paths, engine="zonos3")
+            if args.no_number_norm:
+                norm_nums = False
+            text = apply_lexicon(raw_text, cs, ci, normalize_numbers=norm_nums)
+        else:
+            text = raw_text
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -756,6 +1109,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print("error: input text is empty.", file=sys.stderr)
         return 2
 
+    style = str(opts["style"])
     wpm = float(opts["wpm"])
     max_chunk_words = int(opts["max_chunk_words"])
     safe_max_frames = int(opts["safe_max_frames"])
@@ -771,6 +1125,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(
                 json.dumps(
                     {
+                        "style": style,
+                        "cfg_scale": float(opts["cfg_scale"]),
+                        "speaking_rate": float(opts["speaking_rate"]),
                         "total_words": count_words(text),
                         "chunk_count": len(plan),
                         "wpm": wpm,
@@ -783,6 +1140,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         else:
             print(
                 f"Plan: {len(plan)} chunk(s), {count_words(text)} word(s), "
+                f"style={style}, cfg_scale={float(opts['cfg_scale']):g}, "
+                f"speaking_rate={float(opts['speaking_rate']):g}, "
                 f"wpm={wpm:g}, safe_max_frames={safe_max_frames}"
             )
             for item in plan:
@@ -838,6 +1197,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         use_cpu=not args.no_cpu,
         lock_file=str(lock_file) if lock_file else None,
         lock_timeout=int(opts["lock_timeout"]),
+        loudness=opts["loudness"],  # type: ignore[arg-type]
+        fmax=opts["fmax"],  # type: ignore[arg-type]
+        silence_prefill=opts["silence_prefill"],  # type: ignore[arg-type]
+        headroom_db=opts["headroom_db"],  # type: ignore[arg-type]
         verbose=args.verbose,
     )
 
@@ -861,13 +1224,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 text,
                 wpm=wpm,
                 time_fit=not args.no_time_fit,
+                soft_band=opts["soft_band"],  # type: ignore[arg-type]
             )
     except Exception as exc:
         return _fail_or_fallback(f"render pipeline error: {exc}")
 
     elapsed = time.monotonic() - start_ts
     print(
-        f"ZONOS3-Mini: {elapsed:.3f}s wall, chunks={len(rendered_wavs)}, "
+        f"ZONOS3-Mini: {elapsed:.3f}s wall, style={style}, chunks={len(rendered_wavs)}, "
         f"tempo={tempo:.4f}, output={args.out}",
         file=sys.stderr,
     )
