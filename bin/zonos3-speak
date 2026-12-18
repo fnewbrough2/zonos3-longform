@@ -461,6 +461,58 @@ def resolve_model_path(cli_arg: Optional[str], zonos_bin: Optional[str]) -> Opti
     return None
 
 
+def validate_controls(controls: list[str]) -> list[str]:
+    """Validate repeatable --control ID=DOSE specifications."""
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in controls:
+        spec = raw.strip()
+        if "=" not in spec:
+            raise ValueError(f"--control expects ID=DOSE (got {raw!r})")
+        cid, dose_str = spec.split("=", 1)
+        cid = cid.strip()
+        dose_str = dose_str.strip()
+        if not cid or any(ch.isspace() for ch in cid):
+            raise ValueError(f"--control has invalid direction ID (got {raw!r})")
+        try:
+            dose = float(dose_str)
+        except ValueError as exc:
+            raise ValueError(f"--control dose must be numeric (got {raw!r})") from exc
+        if not math.isfinite(dose):
+            raise ValueError(f"--control dose must be finite (got {raw!r})")
+        if cid in seen:
+            raise ValueError(f"duplicate --control {cid!r}")
+        seen.add(cid)
+        cleaned.append(f"{cid}={dose:g}")
+    return cleaned
+
+
+def validate_control_spans(spans: list[str]) -> list[str]:
+    """Validate repeatable --control-span START:END:ID=DOSE[,ID=DOSE...] specs."""
+    cleaned: list[str] = []
+    for raw in spans:
+        spec = raw.strip()
+        parts = spec.split(":", 2)
+        if len(parts) != 3:
+            raise ValueError(
+                f"--control-span expects START:END:ID=DOSE[,ID=DOSE...] (got {raw!r})"
+            )
+        start_s, end_s, pairs_s = parts
+        try:
+            start_i = int(start_s)
+            end_i = int(end_s)
+        except ValueError as exc:
+            raise ValueError(f"--control-span START and END must be integers (got {raw!r})") from exc
+        if start_i < 0 or end_i <= start_i:
+            raise ValueError(f"--control-span requires 0 <= START < END (got {raw!r})")
+        pairs = [p.strip() for p in pairs_s.split(",") if p.strip()]
+        if not pairs:
+            raise ValueError(f"--control-span requires at least one ID=DOSE pair (got {raw!r})")
+        norm_pairs = validate_controls(pairs)
+        cleaned.append(f"{start_i}:{end_i}:{','.join(norm_pairs)}")
+    return cleaned
+
+
 def build_cli_command(
     *,
     zonos_bin: str,
@@ -479,6 +531,13 @@ def build_cli_command(
     fmax: Optional[float] = None,
     silence_prefill: Optional[int] = None,
     headroom_db: Optional[float] = None,
+    steer_path: Optional[str] = None,
+    controls: Optional[list[str]] = None,
+    control_spans: Optional[list[str]] = None,
+    control_span_rate: Optional[float] = None,
+    steer_hold: Optional[float] = None,
+    steer_onset: Optional[float] = None,
+    steer_ramp: Optional[float] = None,
 ) -> list[str]:
     """Build the zonos3-cli command line, optionally wrapped in flock."""
     cmd: list[str] = []
@@ -512,6 +571,20 @@ def build_cli_command(
         cmd.extend(["--silence-prefill", str(silence_prefill)])
     if headroom_db is not None:
         cmd.extend(["--headroom-db", f"{headroom_db:g}"])
+    if steer_path:
+        cmd.extend(["--steer", steer_path])
+    for ctrl in controls or []:
+        cmd.extend(["--control", ctrl])
+    for span in control_spans or []:
+        cmd.extend(["--control-span", span])
+    if control_span_rate is not None:
+        cmd.extend(["--control-span-rate", f"{control_span_rate:g}"])
+    if steer_hold is not None:
+        cmd.extend(["--steer-hold", f"{steer_hold:g}"])
+    if steer_onset is not None:
+        cmd.extend(["--steer-onset", f"{steer_onset:g}"])
+    if steer_ramp is not None:
+        cmd.extend(["--steer-ramp", f"{steer_ramp:g}"])
     return cmd
 
 
@@ -533,6 +606,13 @@ def make_subprocess_runner(
     fmax: Optional[float] = None,
     silence_prefill: Optional[int] = None,
     headroom_db: Optional[float] = None,
+    steer_path: Optional[str] = None,
+    controls: Optional[list[str]] = None,
+    control_spans: Optional[list[str]] = None,
+    control_span_rate: Optional[float] = None,
+    steer_hold: Optional[float] = None,
+    steer_onset: Optional[float] = None,
+    steer_ramp: Optional[float] = None,
     verbose: bool = False,
 ) -> RunnerFn:
     """Create a runner callable that executes zonos3-cli via subprocess."""
@@ -555,6 +635,13 @@ def make_subprocess_runner(
             fmax=fmax,
             silence_prefill=silence_prefill,
             headroom_db=headroom_db,
+            steer_path=steer_path,
+            controls=controls,
+            control_spans=control_spans,
+            control_span_rate=control_span_rate,
+            steer_hold=steer_hold,
+            steer_onset=steer_onset,
+            steer_ramp=steer_ramp,
         )
         if verbose:
             print(f"[zonos3] exec: {shlex.join(cmd)}", file=sys.stderr)
@@ -878,6 +965,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional ZONOS3 --headroom-db output attenuation 0..24 (env: ZONOS3_HEADROOM_DB).",
     )
     p.add_argument(
+        "--steer",
+        default=None,
+        help="Optional path to steer.gguf steering bundle (env: ZONOS3_STEER; auto-detected next to backbone when --control/--control-span is given).",
+    )
+    p.add_argument(
+        "--control",
+        action="append",
+        default=None,
+        metavar="ID=DOSE",
+        help="Repeatable ZONOS3 steering direction, e.g. delivery.conversational=1.5 or emotions.happy=2.0.",
+    )
+    p.add_argument(
+        "--control-span",
+        action="append",
+        default=None,
+        metavar="START:END:ID=DOSE[,ID=DOSE...]",
+        help="Repeatable hidden-space steering over code-point range [START,END) of the rendered chunk.",
+    )
+    p.add_argument(
+        "--control-span-rate",
+        type=float,
+        default=None,
+        help="Frames per character for --control-span (positive float; requires --control-span).",
+    )
+    p.add_argument(
+        "--steer-hold",
+        type=float,
+        default=None,
+        help="Optional ZONOS3 --steer-hold multiplier in 0..1 (env: ZONOS3_STEER_HOLD; values < 1 require a steer.gguf with steer_release).",
+    )
+    p.add_argument(
+        "--steer-onset",
+        type=float,
+        default=None,
+        help="Optional ZONOS3 --steer-onset seconds in 0..600 before ramping (env: ZONOS3_STEER_ONSET).",
+    )
+    p.add_argument(
+        "--steer-ramp",
+        type=float,
+        default=None,
+        help="Optional ZONOS3 --steer-ramp seconds in 0..600 to reach --steer-hold (env: ZONOS3_STEER_RAMP).",
+    )
+    p.add_argument(
         "--seed",
         type=int,
         default=None,
@@ -1013,6 +1143,20 @@ def resolve_and_validate_options(args: argparse.Namespace) -> dict[str, object]:
     lock_timeout = resolve_numeric_arg(
         args.lock_timeout, "ZONOS3_LOCK_TIMEOUT", DEFAULT_LOCK_TIMEOUT, int, "--lock-timeout"
     )
+    steer_hold = resolve_optional_numeric_arg(
+        args.steer_hold, "ZONOS3_STEER_HOLD", float, "--steer-hold"
+    )
+    steer_onset = resolve_optional_numeric_arg(
+        args.steer_onset, "ZONOS3_STEER_ONSET", float, "--steer-onset"
+    )
+    steer_ramp = resolve_optional_numeric_arg(
+        args.steer_ramp, "ZONOS3_STEER_RAMP", float, "--steer-ramp"
+    )
+    controls = validate_controls(args.control or [])
+    control_spans = validate_control_spans(args.control_span or [])
+    control_span_rate = args.control_span_rate
+    raw_steer = args.steer if args.steer is not None else os.environ.get("ZONOS3_STEER")
+    steer_path = raw_steer.strip() if raw_steer and raw_steer.strip() else None
 
     if wpm <= 0 or not math.isfinite(wpm):
         raise ValueError(f"--wpm must be > 0 (got {wpm})")
@@ -1036,6 +1180,17 @@ def resolve_and_validate_options(args: argparse.Namespace) -> dict[str, object]:
         raise ValueError(f"--pause-ms must be >= 0 (got {pause_ms})")
     if lock_timeout < 0:
         raise ValueError(f"--lock-timeout must be >= 0 (got {lock_timeout})")
+    if control_span_rate is not None:
+        if not control_spans:
+            raise ValueError("--control-span-rate requires at least one --control-span")
+        if control_span_rate <= 0 or not math.isfinite(control_span_rate):
+            raise ValueError(f"--control-span-rate must be > 0 (got {control_span_rate})")
+    if steer_hold is not None and (steer_hold < 0 or steer_hold > 1 or not math.isfinite(steer_hold)):
+        raise ValueError(f"--steer-hold must be in 0..1 (got {steer_hold})")
+    if steer_onset is not None and (steer_onset < 0 or steer_onset > 600 or not math.isfinite(steer_onset)):
+        raise ValueError(f"--steer-onset must be in 0..600 (got {steer_onset})")
+    if steer_ramp is not None and (steer_ramp < 0 or steer_ramp > 600 or not math.isfinite(steer_ramp)):
+        raise ValueError(f"--steer-ramp must be in 0..600 (got {steer_ramp})")
 
     lexicon_paths: list[str] = []
     if args.builtin_tech_lexicon:
@@ -1079,6 +1234,13 @@ def resolve_and_validate_options(args: argparse.Namespace) -> dict[str, object]:
         "safe_max_frames": safe_max_frames,
         "pause_ms": pause_ms,
         "lexicon_paths": lexicon_paths,
+        "steer_path": steer_path,
+        "controls": controls,
+        "control_spans": control_spans,
+        "control_span_rate": control_span_rate,
+        "steer_hold": steer_hold,
+        "steer_onset": steer_onset,
+        "steer_ramp": steer_ramp,
         "lock_file": lock_file,
         "lock_timeout": lock_timeout,
         "embedding": args.embedding if args.embedding is not None else os.environ.get("ZONOS3_EMBEDDING"),
@@ -1132,6 +1294,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "chunk_count": len(plan),
                         "wpm": wpm,
                         "safe_max_frames": safe_max_frames,
+                        "steer": opts["steer_path"],
+                        "controls": opts["controls"],
+                        "control_spans": opts["control_spans"],
                         "chunks": plan,
                     },
                     indent=2,
@@ -1183,6 +1348,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _fail_or_fallback(f"backbone model not found: {model_path!r}")
     if not emb_path or not os.path.isfile(str(emb_path)) or os.path.getsize(str(emb_path)) == 0:
         return _fail_or_fallback(f"speaker embedding not found or empty: {emb_path!r}")
+    steer_path = opts["steer_path"]
+    if steer_path and not os.path.isfile(str(steer_path)):
+        return _fail_or_fallback(f"steering bundle not found: {steer_path!r}")
 
     start_ts = time.monotonic()
     chunks = split_chunks(text, limit=max_chunk_words)
@@ -1201,6 +1369,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         fmax=opts["fmax"],  # type: ignore[arg-type]
         silence_prefill=opts["silence_prefill"],  # type: ignore[arg-type]
         headroom_db=opts["headroom_db"],  # type: ignore[arg-type]
+        steer_path=opts["steer_path"],  # type: ignore[arg-type]
+        controls=opts["controls"],  # type: ignore[arg-type]
+        control_spans=opts["control_spans"],  # type: ignore[arg-type]
+        control_span_rate=opts["control_span_rate"],  # type: ignore[arg-type]
+        steer_hold=opts["steer_hold"],  # type: ignore[arg-type]
+        steer_onset=opts["steer_onset"],  # type: ignore[arg-type]
+        steer_ramp=opts["steer_ramp"],  # type: ignore[arg-type]
         verbose=args.verbose,
     )
 

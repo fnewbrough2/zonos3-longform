@@ -86,6 +86,13 @@ Keep your scripts written in normal English and let `zonos3-speak` normalize acr
 Use `--style` (or `ZONOS3_STYLE`) to trade off literal tightness against natural cadence. Explicit `--cfg-scale` or `--speaking-rate` flags always override the preset.
 
 | Style | `--cfg-scale` | `--speaking-rate` | WPM `atempo` pacing | Best for |
+| `--steer` | `ZONOS3_STEER` | auto | Path to `steer.gguf` (auto-detected next to backbone when `--control`/`--control-span` is given) |
+| `--control` | — | none | Repeatable `ID=DOSE` steering direction (e.g. `delivery.conversational=1.5`, `emotions.happy=2`) |
+| `--control-span` | — | none | Repeatable `START:END:ID=DOSE[,ID=DOSE...]` hidden-space steering over chunk code-point range `[START,END)` |
+| `--control-span-rate` | — | `1` | Frames per character for `--control-span` (requires `--control-span`) |
+| `--steer-hold` | `ZONOS3_STEER_HOLD` | unset | Hold multiplier (`0..1`) after `--steer-onset` + `--steer-ramp` (values `< 1` require `steer_release` in `steer.gguf`) |
+| `--steer-onset` | `ZONOS3_STEER_ONSET` | unset | Seconds (`0..600`) at full dose before ramping down to `--steer-hold` |
+| `--steer-ramp` | `ZONOS3_STEER_RAMP` | unset | Ramp duration in seconds (`0..600`) to `--steer-hold` |
 | --- | --- | --- | --- | --- |
 | `neutral` *(default)* | `2.0` | `12.5` | Rigid fit to target WPM (`0.80x–1.20x`) | Backward-compatible, uniform narration |
 | `conversational` | `1.5` | `13.5` | Soft band (`0.85x–1.20x` untouched at `1.0x`) | Natural briefings, updates, spoken replies |
@@ -132,6 +139,24 @@ Use `--style` (or `ZONOS3_STYLE`) to trade off literal tightness against natural
 - **macOS:** `flock` is not installed by default on macOS. Pass `--no-lock` (or set `ZONOS3_LOCK_FILE=""` for both `zonos3-speak` and `scripts/extract-embedding.sh`), or install `flock` via Homebrew.
 - **Multi-user Linux hosts:** The default lock path `/tmp/zonos3.lock` is shared across users and may hit permission errors if another user owns it. Override it per user with `--lock-file "/tmp/zonos3-$USER.lock"` or `export ZONOS3_LOCK_FILE="/tmp/zonos3-$USER.lock"`.
 
+## Style & emotion steering (`steer.gguf`)
+
+If you download Zyphra's `gguf/steer.gguf` from `Zyphra/ZONOS3-Mini` and place it beside `backbone-ptq.gguf` (or pass `--steer /path/to/steer.gguf`), `zonos3-speak` passes native hidden-space and raw-space steering directions directly to `zonos3-cli`:
+
+```bash
+./bin/zonos3-speak \
+  --embedding ./speaker.npy \
+  --style expressive \
+  --control delivery.conversational=1.5 \
+  --control emotions.happy=2.0 \
+  --control-span "28:38:emphasis_nv_nodur.emphasis=4,mood.arousal=1" \
+  --text "Imagine all those stockings, and not a single pair that matches." \
+  --out ./steered.mp3
+```
+
+- **Global controls (`--control ID=DOSE`, repeatable):** Steer delivery (`delivery.conversational`, `delivery.whisper`, `delivery.loud`, `delivery.tempo`), expressiveness (`expressive.expressive`), mood axes (`mood.valence`, `mood.arousal`), and named emotions (`emotions.happy`, `emotions.serene`, `emotions.sad`, `emotions.relieved`, `emotions.adoring`, `emotions.distressed`, etc.).
+- **Phrase spans (`--control-span START:END:ID=DOSE[,...]`, repeatable):** Apply hidden-space controls over a specific code-point range `[START,END)` of the rendered chunk (best used on single-chunk lines or with `--max-chunk-words` set above the line length).
+- **Steer-then-hold (`--steer-hold`, `--steer-onset`, `--steer-ramp`):** Pass through to `zonos3-cli` when your `steer.gguf` includes a `steer_release` schedule.
 ## How dynamic `--max` and truncation recovery work
 
 ZONOS3-Mini generates audio at **15 frames per second**, and stops automatically as soon as it emits end-of-speech (`eos_frame`). Because `--max` is a ceiling rather than a forced duration, `zonos3-speak` computes:

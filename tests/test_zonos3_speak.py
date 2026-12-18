@@ -1,5 +1,7 @@
 import importlib.machinery
 import importlib.util
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -475,6 +477,102 @@ class TestStylesAndConditioning(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("--headroom-db", proc.stderr)
 
+
+
+class TestSteeringControls(unittest.TestCase):
+    def test_validate_controls_and_spans(self) -> None:
+        self.assertEqual(
+            zs.validate_controls(["delivery.conversational=1.5", "emotions.happy=2.0"]),
+            ["delivery.conversational=1.5", "emotions.happy=2"],
+        )
+        self.assertEqual(
+            zs.validate_control_spans(["0:12:emphasis_nv_nodur.emphasis=4,mood.arousal=1.0"]),
+            ["0:12:emphasis_nv_nodur.emphasis=4,mood.arousal=1"],
+        )
+        with self.assertRaises(ValueError):
+            zs.validate_controls(["missing_equals"])
+        with self.assertRaises(ValueError):
+            zs.validate_controls(["mood.valence=abc"])
+        with self.assertRaises(ValueError):
+            zs.validate_controls(["mood.valence=1", "mood.valence=2"])
+        with self.assertRaises(ValueError):
+            zs.validate_control_spans(["10:5:mood.valence=1"])
+        with self.assertRaises(ValueError):
+            zs.validate_control_spans(["0:5:bad_pair"])
+
+    def test_build_cli_command_with_steering(self) -> None:
+        cmd = zs.build_cli_command(
+            zonos_bin="/usr/local/bin/zonos3-cli",
+            model_path="/models/backbone-ptq.gguf",
+            chunk="Hello world.",
+            wav_path="/tmp/out.wav",
+            embedding_path="/voices/spk.npy",
+            max_frames=300,
+            lock_file=None,
+            steer_path="/models/steer.gguf",
+            controls=["delivery.conversational=1.5", "emotions.happy=2"],
+            control_spans=["0:5:emphasis_nv_nodur.emphasis=4"],
+            control_span_rate=1.2,
+            steer_hold=0.35,
+            steer_onset=4.0,
+            steer_ramp=1.0,
+        )
+        self.assertIn("--steer", cmd)
+        self.assertEqual(cmd[cmd.index("--steer") + 1], "/models/steer.gguf")
+        ctrl_indices = [i for i, v in enumerate(cmd) if v == "--control"]
+        self.assertEqual(len(ctrl_indices), 2)
+        self.assertEqual(cmd[ctrl_indices[0] + 1], "delivery.conversational=1.5")
+        self.assertEqual(cmd[ctrl_indices[1] + 1], "emotions.happy=2")
+        self.assertIn("--control-span", cmd)
+        self.assertEqual(cmd[cmd.index("--control-span") + 1], "0:5:emphasis_nv_nodur.emphasis=4")
+        self.assertEqual(cmd[cmd.index("--control-span-rate") + 1], "1.2")
+        self.assertEqual(cmd[cmd.index("--steer-hold") + 1], "0.35")
+        self.assertEqual(cmd[cmd.index("--steer-onset") + 1], "4")
+        self.assertEqual(cmd[cmd.index("--steer-ramp") + 1], "1")
+
+    def test_steering_option_validation(self) -> None:
+        parser = zs.build_arg_parser()
+        with self.assertRaises(ValueError):
+            zs.resolve_and_validate_options(parser.parse_args(["--control-span-rate", "1.5"]))
+        with self.assertRaises(ValueError):
+            zs.resolve_and_validate_options(parser.parse_args(["--steer-hold", "1.5"]))
+        with self.assertRaises(ValueError):
+            zs.resolve_and_validate_options(parser.parse_args(["--steer-onset", "-1"]))
+        with self.assertRaises(ValueError):
+            zs.resolve_and_validate_options(parser.parse_args(["--steer-ramp", "700"]))
+
+        opts = zs.resolve_and_validate_options(
+            parser.parse_args([
+                "--steer", "/models/steer.gguf",
+                "--control", "delivery.conversational=2.0",
+                "--control-span", "0:8:mood.valence=2.5",
+                "--control-span-rate", "1.0",
+                "--steer-hold", "0.5",
+                "--steer-onset", "4",
+                "--steer-ramp", "1",
+            ])
+        )
+        self.assertEqual(opts["steer_path"], "/models/steer.gguf")
+        self.assertEqual(opts["controls"], ["delivery.conversational=2"])
+        self.assertEqual(opts["control_spans"], ["0:8:mood.valence=2.5"])
+        self.assertEqual(opts["control_span_rate"], 1.0)
+        self.assertEqual(opts["steer_hold"], 0.5)
+        self.assertEqual(opts["steer_onset"], 4.0)
+        self.assertEqual(opts["steer_ramp"], 1.0)
+
+    def test_dry_run_json_includes_steering(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = zs.main([
+                "--dry-run", "--json",
+                "--text", "Hello world.",
+                "--control", "delivery.conversational=1.5",
+                "--control-span", "0:5:emphasis_nv_nodur.emphasis=4",
+            ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["controls"], ["delivery.conversational=1.5"])
+        self.assertEqual(payload["control_spans"], ["0:5:emphasis_nv_nodur.emphasis=4"])
 
 if __name__ == "__main__":
     unittest.main()
